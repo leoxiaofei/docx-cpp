@@ -1,6 +1,8 @@
 #include "docx/docx.h"
 
 #include <algorithm>
+#include <functional>
+#include <set>
 
 #include "docx/build_xml.h"
 
@@ -32,8 +34,37 @@ const char* const kContentTypeApp =
     "application/vnd.openxmlformats-officedocument.extended-properties+xml";
 const char* const kContentTypeCustom =
     "application/vnd.openxmlformats-officedocument.custom-properties+xml";
+const char* const kContentTypeComments =
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml";
+const char* const kContentTypeFootnotes =
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml";
 
 std::string number_suffix(std::size_t index) { return std::to_string(index + 1); }
+
+/// Registers every external hyperlink reachable from `paragraph` as a
+/// relationship, so `<w:hyperlink r:id="rIdHyperlinkN">` resolves instead of
+/// dangling. Internal anchors address a bookmark and need no relationship.
+std::size_t collect_hyperlinks(const Paragraph& paragraph, Rels& rels) {
+  const std::vector<ParagraphChild>& children = paragraph.children();
+  std::size_t added = 0;
+  for (std::size_t i = 0; i < children.size(); ++i) {
+    if (children[i].kind() != ParagraphChild::Kind::Hyperlink) {
+      continue;
+    }
+    const Hyperlink& link = children[i].hyperlink();
+    if (link.type() != HyperlinkType::External) {
+      continue;
+    }
+    // The rid is fixed at construction time (`rIdHyperlinkN`, like docx-rs),
+    // so it cannot clash with the numeric rIds used for package parts.
+    rels.add_relationship(Relationship(link.rid(),
+                                       std::string(kRelTypeBase) + "hyperlink",
+                                       link.link())
+                              .target_mode("External"));
+    ++added;
+  }
+  return added;
+}
 
 /// `<w:fonts … />` — docx-rs writes an empty font table unless fonts are added.
 std::string build_font_table() {
@@ -45,6 +76,38 @@ std::string build_font_table() {
   w.attr("xmlns:w", "http://schemas.openxmlformats.org/wordprocessingml/2006/main");
   w.end();
   return w.into_inner();
+}
+
+void collect_paragraph_images(const Paragraph& paragraph,
+                              std::vector<std::pair<std::string, std::string> >& out);
+
+void collect_child_images(const ParagraphChild& child,
+                          std::vector<std::pair<std::string, std::string> >& out) {
+  if (child.kind() == ParagraphChild::Kind::Run) {
+    const std::vector<RunChild>& children = child.run().children();
+    for (std::size_t i = 0; i < children.size(); ++i) {
+      if (children[i].kind() != RunChild::Kind::Drawing) {
+        continue;
+      }
+      const Drawing* drawing = children[i].drawing();
+      if (drawing != nullptr && !drawing->pic().data().empty()) {
+        out.push_back(std::make_pair(drawing->pic().id(), drawing->pic().data()));
+      }
+    }
+  } else if (child.kind() == ParagraphChild::Kind::Hyperlink) {
+    const std::vector<ParagraphChild>& runs = child.hyperlink().children();
+    for (std::size_t i = 0; i < runs.size(); ++i) {
+      collect_child_images(runs[i], out);
+    }
+  }
+}
+
+void collect_paragraph_images(const Paragraph& paragraph,
+                              std::vector<std::pair<std::string, std::string> >& out) {
+  const std::vector<ParagraphChild>& children = paragraph.children();
+  for (std::size_t i = 0; i < children.size(); ++i) {
+    collect_child_images(children[i], out);
+  }
 }
 
 }  // namespace
@@ -69,12 +132,27 @@ void XMLDocx::pack_to(ZipWriter& zip) const {
   zip.add_file("word/settings.xml", settings);
   zip.add_file("word/fontTable.xml", font_table);
   zip.add_file("word/numbering.xml", numberings);
+  zip.add_file("word/comments.xml", comments);
+  zip.add_file("word/footnotes.xml", footnotes);
+
+  if (!media.empty()) {
+    zip.add_dir("word/media/");
+    for (std::size_t i = 0; i < media.size(); ++i) {
+      zip.add_file("word/media/" + media[i].first, media[i].second);
+    }
+  }
 
   for (std::size_t i = 0; i < headers.size(); ++i) {
     zip.add_file("word/header" + number_suffix(i) + ".xml", headers[i]);
+    if (i < headers_rels.size() && !headers_rels[i].empty()) {
+      zip.add_file("word/_rels/header" + number_suffix(i) + ".xml.rels", headers_rels[i]);
+    }
   }
   for (std::size_t i = 0; i < footers.size(); ++i) {
     zip.add_file("word/footer" + number_suffix(i) + ".xml", footers[i]);
+    if (i < footers_rels.size() && !footers_rels[i].empty()) {
+      zip.add_file("word/_rels/footer" + number_suffix(i) + ".xml.rels", footers_rels[i]);
+    }
   }
 }
 
@@ -195,42 +273,84 @@ Docx& Docx::doc_id(const std::string& id) {
 XMLDocx Docx::build() {
   XMLDocx out;
 
+  // Pictures are collected before any part relationship id is handed out: their
+  // ids come from the model (the `a:blip r:embed` value a reader preserved), and
+  // the ids invented here for package parts must not collide with them.
+  std::vector<std::pair<std::string, std::string> > body_pictures;
+  for (std::size_t i = 0; i < document_.children().size(); ++i) {
+    const DocumentChild& child = document_.children()[i];
+    if (child.kind() == DocumentChild::Kind::Paragraph) {
+      collect_paragraph_images(child.paragraph(), body_pictures);
+    }
+  }
+  std::set<std::string> taken_ids;
+  for (std::size_t i = 0; i < body_pictures.size(); ++i) {
+    taken_ids.insert(body_pictures[i].first);
+  }
+
   // --- relationships inside word/ -----------------------------------------
   DocumentRels document_rels;
   std::uint32_t next_rel = 1;
-  const std::uint32_t styles_rel = next_rel++;
-  const std::uint32_t settings_rel = next_rel++;
-  const std::uint32_t numbering_rel = next_rel++;
-  const std::uint32_t font_table_rel = next_rel++;
+  const std::function<std::string()> alloc_rel_id = [&next_rel, &taken_ids]() -> std::string {
+    for (;;) {
+      const std::string candidate = "rId" + std::to_string(next_rel++);
+      if (taken_ids.find(candidate) == taken_ids.end()) {
+        return candidate;
+      }
+    }
+  };
 
   document_rels.add_relationship(
-      Relationship("rId" + std::to_string(styles_rel), std::string(kRelTypeBase) + "styles",
-                   "styles.xml"));
+      Relationship(alloc_rel_id(), std::string(kRelTypeBase) + "styles", "styles.xml"));
   document_rels.add_relationship(
-      Relationship("rId" + std::to_string(settings_rel), std::string(kRelTypeBase) + "settings",
-                   "settings.xml"));
+      Relationship(alloc_rel_id(), std::string(kRelTypeBase) + "settings", "settings.xml"));
   document_rels.add_relationship(
-      Relationship("rId" + std::to_string(numbering_rel), std::string(kRelTypeBase) + "numbering",
-                   "numbering.xml"));
+      Relationship(alloc_rel_id(), std::string(kRelTypeBase) + "numbering", "numbering.xml"));
   document_rels.add_relationship(
-      Relationship("rId" + std::to_string(font_table_rel), std::string(kRelTypeBase) + "fontTable",
-                   "fontTable.xml"));
+      Relationship(alloc_rel_id(), std::string(kRelTypeBase) + "fontTable", "fontTable.xml"));
 
   // Header/footer parts get their ids from the section property.
   SectionProperty& section = document_.section_property();
   for (std::size_t i = 0; i < headers_.size(); ++i) {
-    const std::string rel_id = "rId" + std::to_string(next_rel++);
+    const std::string rel_id = alloc_rel_id();
     document_rels.add_relationship(
         Relationship(rel_id, std::string(kRelTypeBase) + "header",
                      "header" + number_suffix(i) + ".xml"));
     section.header_reference(header_types_[i], rel_id);
   }
   for (std::size_t i = 0; i < footers_.size(); ++i) {
-    const std::string rel_id = "rId" + std::to_string(next_rel++);
+    const std::string rel_id = alloc_rel_id();
     document_rels.add_relationship(
         Relationship(rel_id, std::string(kRelTypeBase) + "footer",
                      "footer" + number_suffix(i) + ".xml"));
     section.footer_reference(footer_types_[i], rel_id);
+  }
+
+  // External hyperlinks used in the body need relationship entries.
+  for (std::size_t i = 0; i < document_.children().size(); ++i) {
+    const DocumentChild& child = document_.children()[i];
+    if (child.kind() == DocumentChild::Kind::Paragraph) {
+      collect_hyperlinks(child.paragraph(), document_rels);
+    }
+  }
+
+  // Comments and footnotes are always present as parts, as in docx-rs.
+  document_rels.add_relationship(Relationship(alloc_rel_id(),
+                                              std::string(kRelTypeBase) + "comments",
+                                              "comments.xml"));
+  document_rels.add_relationship(Relationship(alloc_rel_id(),
+                                              std::string(kRelTypeBase) + "footnotes",
+                                              "footnotes.xml"));
+
+  // Body pictures: named imageN.png in document order and registered under the
+  // relationship id the drawing already references.
+  std::vector<std::pair<std::string, std::string> > media;
+  std::size_t media_index = 0;
+  for (std::size_t i = 0; i < body_pictures.size(); ++i) {
+    const std::string file = "image" + number_suffix(media_index++) + ".png";
+    document_rels.add_relationship(Relationship(
+        body_pictures[i].first, std::string(kRelTypeBase) + "image", "media/" + file));
+    media.push_back(std::make_pair(file, body_pictures[i].second));
   }
 
   // --- package rels --------------------------------------------------------
@@ -250,9 +370,12 @@ XMLDocx Docx::build() {
   content_types.add_default("rels",
                             "application/vnd.openxmlformats-package.relationships+xml");
   content_types.add_default("xml", "application/xml");
+  content_types.add_default("png", "image/png");
   content_types.add_override("/word/document.xml", kContentTypeMain);
   content_types.add_override("/word/styles.xml", kContentTypeStyles);
   content_types.add_override("/word/settings.xml", kContentTypeSettings);
+  content_types.add_override("/word/comments.xml", kContentTypeComments);
+  content_types.add_override("/word/footnotes.xml", kContentTypeFootnotes);
   content_types.add_override("/word/numbering.xml", kContentTypeNumbering);
   content_types.add_override("/word/fontTable.xml", kContentTypeFontTable);
   content_types.add_override("/docProps/core.xml", kContentTypeCore);
@@ -271,6 +394,8 @@ XMLDocx Docx::build() {
   out.settings = settings_.build();
   out.numberings = numberings_.build();
   out.font_table = build_font_table();
+  out.comments = comments_.build();
+  out.footnotes = footnotes_.build();
   out.content_type = content_types.build();
   out.rels = package_rels.build();
   out.document_rels = document_rels.build();
@@ -279,13 +404,60 @@ XMLDocx Docx::build() {
   out.custom = custom_props_.build();
 
   out.headers.reserve(headers_.size());
+  out.headers_rels.resize(headers_.size());
   for (std::size_t i = 0; i < headers_.size(); ++i) {
     out.headers.push_back(headers_[i].build());
+
+    HeaderRels header_rels;
+    std::size_t entries = 0;
+    std::vector<std::pair<std::string, std::string> > pictures;
+    for (std::size_t j = 0; j < headers_[i].children().size(); ++j) {
+      const HeaderChild& child = headers_[i].children()[j];
+      if (child.kind() == HeaderChild::Kind::Paragraph) {
+        entries += collect_hyperlinks(child.paragraph(), header_rels);
+        collect_paragraph_images(child.paragraph(), pictures);
+      }
+    }
+    for (std::size_t j = 0; j < pictures.size(); ++j) {
+      const std::string file = "image" + number_suffix(media_index++) + ".png";
+      header_rels.add_relationship(Relationship(
+          pictures[j].first, std::string(kRelTypeBase) + "image", "media/" + file));
+      media.push_back(std::make_pair(file, pictures[j].second));
+      ++entries;
+    }
+    if (entries > 0) {
+      out.headers_rels[i] = header_rels.build();
+    }
   }
+
   out.footers.reserve(footers_.size());
+  out.footers_rels.resize(footers_.size());
   for (std::size_t i = 0; i < footers_.size(); ++i) {
     out.footers.push_back(footers_[i].build());
+
+    FooterRels footer_rels;
+    std::size_t entries = 0;
+    std::vector<std::pair<std::string, std::string> > pictures;
+    for (std::size_t j = 0; j < footers_[i].children().size(); ++j) {
+      const HeaderChild& child = footers_[i].children()[j];
+      if (child.kind() == HeaderChild::Kind::Paragraph) {
+        entries += collect_hyperlinks(child.paragraph(), footer_rels);
+        collect_paragraph_images(child.paragraph(), pictures);
+      }
+    }
+    for (std::size_t j = 0; j < pictures.size(); ++j) {
+      const std::string file = "image" + number_suffix(media_index++) + ".png";
+      footer_rels.add_relationship(Relationship(
+          pictures[j].first, std::string(kRelTypeBase) + "image", "media/" + file));
+      media.push_back(std::make_pair(file, pictures[j].second));
+      ++entries;
+    }
+    if (entries > 0) {
+      out.footers_rels[i] = footer_rels.build();
+    }
   }
+  // Header and footer pictures were appended to `media` above.
+  out.media = media;
   return out;
 }
 

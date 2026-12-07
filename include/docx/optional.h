@@ -29,7 +29,12 @@ class Maybe {
       new (&storage_) T(other.get());
     }
   }
-  Maybe(Maybe&& other) : has_(other.has_) {
+  // The noexcept specification has to propagate from T: without it, containers
+  // of types built from Maybe (Paragraph, DocumentChild, …) are not
+  // nothrow-movable, and std::vector falls back to copying on reallocation
+  // instead of moving. This alone was the dominant cost of building a document.
+  Maybe(Maybe&& other) noexcept(std::is_nothrow_move_constructible<T>::value)
+      : has_(other.has_) {
     if (has_) {
       new (&storage_) T(std::move(other.get()));
     }
@@ -50,7 +55,8 @@ class Maybe {
     return *this;
   }
 
-  Maybe& operator=(Maybe&& other) {
+  Maybe& operator=(Maybe&& other) noexcept(std::is_nothrow_move_constructible<T>::value &&
+                                           std::is_nothrow_move_assignable<T>::value) {
     if (this == &other) {
       return *this;
     }

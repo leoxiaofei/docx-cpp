@@ -134,6 +134,163 @@ TEST_CASE("zip: pack_to_string produces a readable archive") {
   CHECK(contains(document, ">zipped<"));
 }
 
+TEST_CASE("docx: an external hyperlink gets a relationship entry") {
+  docx::reset_hyperlink_id();  // ids come from a process-wide counter, as in docx-rs
+  docx::Hyperlink link("https://example.com/a?b=1&c=2");
+  link.add_run(docx::Run().add_text("example"));
+
+  docx::Paragraph paragraph;
+  paragraph.add_hyperlink(link);
+
+  docx::Docx builder;
+  builder.add_paragraph(paragraph);
+
+  const docx::XMLDocx xml = builder.build();
+
+  // The body reference and the relationship must agree, or Word reports a
+  // dangling r:id.
+  CHECK(contains(xml.document, "r:id=\"rIdHyperlink1\""));
+  CHECK(contains(xml.document_rels, "Id=\"rIdHyperlink1\""));
+  CHECK(contains(xml.document_rels, "TargetMode=\"External\""));
+  CHECK(contains(xml.document_rels, "relationships/hyperlink"));
+  // The target is escaped once, at construction.
+  CHECK(contains(xml.document_rels, "https://example.com/a?b=1&amp;c=2"));
+}
+
+TEST_CASE("docx: an internal anchor needs no relationship") {
+  docx::reset_hyperlink_id();
+  docx::Hyperlink link("Anchor1", docx::HyperlinkType::Anchor);
+  link.add_run(docx::Run().add_text("jump"));
+
+  docx::Paragraph paragraph;
+  paragraph.add_hyperlink(link);
+
+  docx::Docx builder;
+  builder.add_paragraph(paragraph);
+
+  const docx::XMLDocx xml = builder.build();
+  CHECK(contains(xml.document, "w:anchor=\"Anchor1\""));
+  CHECK(!contains(xml.document_rels, "rIdHyperlink"));
+}
+
+TEST_CASE("docx: a hyperlink in a header emits a header rels part") {
+  docx::reset_hyperlink_id();
+  docx::Hyperlink link("https://example.com/head");
+  link.add_run(docx::Run().add_text("site"));
+
+  docx::Paragraph paragraph;
+  paragraph.add_hyperlink(link);
+
+  docx::Header header;
+  header.add_paragraph(paragraph);
+
+  docx::Docx builder;
+  builder.add_paragraph(docx::Paragraph().add_run(docx::Run().add_text("body")));
+  builder.header(header);
+
+  const docx::XMLDocx xml = builder.build();
+  REQUIRE(xml.headers_rels.size() == 1);
+  CHECK(!xml.headers_rels[0].empty());
+  CHECK(contains(xml.headers_rels[0], "rIdHyperlink1"));
+}
+
+TEST_CASE("docx: an image adds a media part and an image relationship") {
+  docx::Docx builder;
+  docx::Pic pic("rIdImage1", std::string("\x89PNG\r\n\x1a\n", 8));
+  pic.size(9525, 9525).name("pixel");
+
+  docx::Paragraph paragraph;
+  paragraph.add_run(docx::Run().add_image(pic));
+  builder.add_paragraph(paragraph);
+
+  const docx::XMLDocx xml = builder.build();
+
+  REQUIRE(xml.media.size() == 1);
+  CHECK(xml.media[0].first == "image1.png");
+  CHECK(contains(xml.document, "<w:drawing>"));
+  CHECK(contains(xml.document, "r:embed=\"rIdImage1\""));
+  CHECK(contains(xml.document, "cx=\"9525\" cy=\"9525\""));
+  CHECK(contains(xml.document_rels, "media/image1.png"));
+  CHECK(contains(xml.content_type, "image/png"));
+}
+
+TEST_CASE("docx: comments land in word/comments.xml") {
+  docx::Docx builder;
+
+  docx::Paragraph paragraph;
+  paragraph.add_run(docx::Run().add_comment_range_start(0));
+  paragraph.add_run(docx::Run().add_text("reviewed"));
+  paragraph.add_run(docx::Run().add_comment_range_end(0));
+  builder.add_paragraph(paragraph);
+
+  docx::Comments comments;
+  comments.add_comment(docx::Comment(0, "leoxiaofei", "2026-01-01T00:00:00Z", "a note"));
+  builder.comments(comments);
+
+  const docx::XMLDocx xml = builder.build();
+
+  CHECK(contains(xml.document, "<w:commentRangeStart w:id=\"0\" />"));
+  CHECK(contains(xml.document, "<w:commentRangeEnd w:id=\"0\" />"));
+  CHECK(contains(xml.comments, "<w:comment w:id=\"0\""));
+  CHECK(contains(xml.comments, "w:author=\"leoxiaofei\""));
+  CHECK(contains(xml.comments, ">a note<"));
+  CHECK(contains(xml.content_type, "/word/comments.xml"));
+}
+
+TEST_CASE("docx: footnotes land in word/footnotes.xml") {
+  docx::Docx builder;
+
+  docx::Paragraph paragraph;
+  paragraph.add_run(docx::Run().add_text("text"));
+  paragraph.add_run(docx::Run().add_footnote_reference(2));
+  builder.add_paragraph(paragraph);
+
+  docx::Footnotes footnotes;
+  footnotes.add_footnote(docx::Footnote(
+      2, std::vector<docx::Paragraph>(
+             1, docx::Paragraph().add_run(docx::Run().add_text("the note")))));
+  builder.footnotes(footnotes);
+
+  const docx::XMLDocx xml = builder.build();
+
+  CHECK(contains(xml.document, "<w:footnoteReference w:id=\"2\" />"));
+  // docx-rs applies the FootnoteReference character style to the anchor run.
+  CHECK(contains(xml.document, "w:rStyle w:val=\"FootnoteReference\""));
+  CHECK(contains(xml.footnotes, "<w:footnote w:id=\"2\">"));
+  CHECK(contains(xml.footnotes, ">the note<"));
+  CHECK(contains(xml.content_type, "/word/footnotes.xml"));
+}
+
+TEST_CASE("docx: a table style carries tcPr then tblPr") {
+  docx::Style table_style("TableStyle1", docx::StyleType::Table);
+  table_style.name("Table Style");
+
+  docx::Styles styles;
+  styles.add_style(table_style);
+
+  const std::string xml = styles.build();
+  const std::size_t tc = xml.find("<w:tcPr");
+  const std::size_t tbl = xml.find("<w:tblPr");
+
+  REQUIRE(tc != std::string::npos);
+  REQUIRE(tbl != std::string::npos);
+  // docx-rs writes the cell properties before the table properties.
+  CHECK(tc < tbl);
+  CHECK(contains(xml, "<w:tcPr />"));
+}
+
+TEST_CASE("docx: a paragraph style has no table properties") {
+  docx::Style paragraph_style("Heading9", docx::StyleType::Paragraph);
+  paragraph_style.name("Heading 9");
+
+  docx::Styles styles;
+  styles.add_style(paragraph_style);
+
+  const std::string xml = styles.build();
+  CHECK(!contains(xml, "<w:tblPr"));
+  CHECK(!contains(xml, "<w:tcPr"));
+}
+
 TEST_CASE("docx: pack writes a file that can be read back") {
   docx::Docx builder;
   builder.add_paragraph(docx::Paragraph().add_run(docx::Run().add_text("on disk")));

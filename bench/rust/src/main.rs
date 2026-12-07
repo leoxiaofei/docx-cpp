@@ -64,16 +64,21 @@ fn main() {
 
     let template = create_template(paragraph_count, runs_per_paragraph);
 
+    // `Docx::build(self)` consumes the builder and `XMLDocx::pack(self)`
+    // consumes the part set, so both need an input per iteration. Pre-build the
+    // inputs outside the timed region (what criterion's `iter_batched` does) so
+    // each benchmark measures the operation itself and nothing else — the same
+    // thing the C++ harness measures.
+    let mut build_pool: Vec<Docx> = (0..iterations).map(|_| template.clone()).collect();
+
     let build = measure(
         || {
-            black_box(template.clone().build());
+            let docx = build_pool.pop().expect("pre-cloned Docx");
+            black_box(docx.build());
         },
         iterations,
     );
 
-    // `XMLDocx::pack` consumes the value and `XMLDocx` is not `Clone`, so build
-    // the inputs up front (like criterion's `iter_batched` setup) and let each
-    // measured iteration consume one. The timed section is the pack alone.
     let mut built_pool: Vec<XMLDocx> =
         (0..iterations).map(|_| template.clone().build()).collect();
 
@@ -87,14 +92,13 @@ fn main() {
         iterations,
     );
 
+    let mut build_pack_pool: Vec<Docx> = (0..iterations).map(|_| template.clone()).collect();
+
     let build_pack = measure(
         || {
+            let docx = build_pack_pool.pop().expect("pre-cloned Docx");
             let mut cursor = Cursor::new(Vec::with_capacity(64 * 1024));
-            template
-                .clone()
-                .build()
-                .pack(&mut cursor)
-                .expect("build+pack");
+            docx.build().pack(&mut cursor).expect("build+pack");
             black_box(cursor.into_inner());
         },
         iterations,

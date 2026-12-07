@@ -1,46 +1,666 @@
+// Reading existing .docx packages back into the document model.
+//
+// Mirrors docx-rs `read_docx` (src/reader/read_docx.rs): the Rust crate parses
+// a package and returns the same `Docx` builder type it writes, so a document
+// can be read, modified and written again.
+//
+// Three rules shape this file:
+//
+//   * Every part is parsed on its own. A part that is not in the package is
+//     skipped (a missing `word/styles.xml` is not an error), a relationship
+//     that cannot be resolved degrades to plain content, and any element the
+//     parser does not know is ignored.
+//   * Only a broken package raises: `word/document.xml` missing, or a part that
+//     is present but whose XML does not parse. The message always names the
+//     part, e.g. "cannot parse word/styles.xml: ...".
+//   * The model keeps text escaped (docx-rs escapes at construction and its
+//     writer emits the stored bytes verbatim), so parsed character data - which
+//     the XML parser has already entity-decoded - goes through the escaping
+//     constructors again. That is what makes `&amp;` survive a round trip.
+//
+// Known limitations, all of them outside the scope of the current model: a
+// table nested inside a table cell is skipped (`TableCell` stores paragraphs
+// only), and so is a table wrapped in a block-level container (`w:sdt`,
+// `w:ins`, `w:customXml`, `w:altChunk`, ...) because only direct body, header,
+// footer and cell children are walked; a `w:hyperlink`'s relationship id is
+// reallocated on read (the `Hyperlink` constructor owns the id and the model has
+// no setter); and only the final body-level `<w:sectPr>` is modelled.
 #include "docx/reader.h"
 
 #include <pugixml.hpp>
 
+#include <algorithm>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <map>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "docx/comments.h"
+#include "docx/document.h"
+#include "docx/footnotes.h"
+#include "docx/numbering.h"
+#include "docx/paragraph.h"
+#include "docx/section_property.h"
+#include "docx/styles.h"
+#include "docx/table.h"
+#include "docx/types.h"
+#include "docx/zipper.h"
 
 namespace docx {
 namespace {
 
-/// docx-rs keeps text in its escaped form, so parsed character data (already
-/// entity-decoded by the XML parser) is re-escaped when it enters the model.
+const char* const kDocumentPart = "word/document.xml";
+const char* const kDocumentRelsPart = "word/_rels/document.xml.rels";
+const char* const kStylesPart = "word/styles.xml";
+const char* const kNumberingPart = "word/numbering.xml";
+const char* const kCommentsPart = "word/comments.xml";
+const char* const kFootnotesPart = "word/footnotes.xml";
+
+// ---------------------------------------------------------------------------
+// XML helpers
+// ---------------------------------------------------------------------------
+
+/// Attribute value, or nullptr when the attribute is absent.
+const char* attr(pugi::xml_node node, const char* name) {
+  const pugi::xml_attribute attribute = node.attribute(name);
+  return attribute ? attribute.value() : nullptr;
+}
+
+std::string attr_string(pugi::xml_node node, const char* name) {
+  const char* value = attr(node, name);
+  return value != nullptr ? std::string(value) : std::string();
+}
+
+int attr_int(pugi::xml_node node, const char* name, int fallback = 0) {
+  const char* value = attr(node, name);
+  return value != nullptr ? std::atoi(value) : fallback;
+}
+
+/// Non-negative integer value (`std::size_t` target, like docx-rs
+/// `Option<usize>`). False for a negative or unparsable value: casting a
+/// negative twip to `std::size_t` would wrap into a huge number and make the
+/// package change every time it is read and written again.
+bool parse_size(const char* text, std::size_t& out) {
+  if (text == nullptr || *text == '\0' || *text == '-') {
+    return false;
+  }
+  char* end = nullptr;
+  const unsigned long long value = std::strtoull(text, &end, 10);
+  if (end == text) {
+    return false;
+  }
+  out = static_cast<std::size_t>(value);
+  return true;
+}
+
+/// `<w:x w:val="1|true|on"/>` truthiness for an attribute value.
+bool attribute_true(pugi::xml_node node, const char* name) {
+  const char* value = attr(node, name);
+  if (value == nullptr) {
+    return false;
+  }
+  return std::strcmp(value, "0") != 0 && std::strcmp(value, "false") != 0 &&
+         std::strcmp(value, "off") != 0;
+}
+
+/// `<w:b />` is on when it carries no `w:val`; `w:val="false"` turns it off.
+/// This is the OOXML "on/off property with a toggle value" shape shared by
+/// `w:b`, `w:i`, `w:strike`, `w:caps`, `w:semiHidden`, ...
+bool toggle_value(pugi::xml_node node) {
+  const char* value = attr(node, "w:val");
+  if (value == nullptr) {
+    return true;
+  }
+  return std::strcmp(value, "0") != 0 && std::strcmp(value, "false") != 0 &&
+         std::strcmp(value, "off") != 0;
+}
+
+/// Character data of an element. pugixml has already decoded the entities, and
+/// the model constructors (`Text`, `Style::name`, ...) escape them again.
 std::string text_of(pugi::xml_node node) { return node.text().get(); }
 
-const char* attr(pugi::xml_node node, const char* name) {
-  const pugi::xml_attribute a = node.attribute(name);
-  return a ? a.value() : nullptr;
+/// Parse a whole part, naming it in the error when the XML is broken.
+void load_part(const std::string& xml, const char* part, pugi::xml_document& out) {
+  const pugi::xml_parse_result result = out.load_buffer(xml.data(), xml.size());
+  if (!result) {
+    throw ReadDocxError(std::string("cannot parse ") + part + ": " + result.description());
+  }
 }
 
-bool has_child(pugi::xml_node node, const char* name) {
-  for (pugi::xml_node child = node.first_child(); child; child = child.next_sibling()) {
-    if (std::strcmp(child.name(), name) == 0) {
-      return true;
+/// Document element, checked against the expected (prefixed) element name.
+pugi::xml_node root_of(pugi::xml_document& document, const char* expected, const char* part) {
+  pugi::xml_node root = document.document_element();
+  if (std::strcmp(root.name(), expected) != 0) {
+    throw ReadDocxError(std::string("unexpected root element in ") + part + ": " +
+                        root.name());
+  }
+  return root;
+}
+
+/// Read one archive entry, naming the part when the archive refuses to yield it.
+std::string read_part(ZipReader& zip, const std::string& name) {
+  try {
+    return zip.read(name);
+  } catch (const std::exception& error) {
+    throw ReadDocxError("cannot read " + name + ": " + error.what());
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Enum decoding
+// ---------------------------------------------------------------------------
+//
+// The writer emits exactly the strings `to_string()` produces, so every parser
+// below accepts the full writer vocabulary and falls back to the value the
+// corresponding C++ type defaults to.
+
+AlignmentType alignment_from(const char* value) {
+  if (value == nullptr) {
+    return AlignmentType::Left;
+  }
+  if (std::strcmp(value, "center") == 0) return AlignmentType::Center;
+  if (std::strcmp(value, "right") == 0) return AlignmentType::Right;
+  if (std::strcmp(value, "both") == 0) return AlignmentType::Both;
+  if (std::strcmp(value, "distribute") == 0) return AlignmentType::Distribute;
+  if (std::strcmp(value, "start") == 0) return AlignmentType::Start;
+  if (std::strcmp(value, "end") == 0) return AlignmentType::End;
+  if (std::strcmp(value, "justified") == 0) return AlignmentType::Justified;
+  return AlignmentType::Left;
+}
+
+StyleType style_type_from(const char* value) {
+  if (value == nullptr) {
+    return StyleType::Paragraph;
+  }
+  if (std::strcmp(value, "character") == 0) return StyleType::Character;
+  if (std::strcmp(value, "numbering") == 0) return StyleType::Numbering;
+  if (std::strcmp(value, "table") == 0) return StyleType::Table;
+  return StyleType::Paragraph;
+}
+
+LevelSuffixType level_suffix_from(const char* value) {
+  if (value == nullptr) {
+    return LevelSuffixType::Tab;
+  }
+  if (std::strcmp(value, "nothing") == 0) return LevelSuffixType::Nothing;
+  if (std::strcmp(value, "space") == 0) return LevelSuffixType::Space;
+  return LevelSuffixType::Tab;
+}
+
+TabValueType tab_value_from(const char* value) {
+  if (value == nullptr) {
+    return TabValueType::Left;
+  }
+  if (std::strcmp(value, "bar") == 0) return TabValueType::Bar;
+  if (std::strcmp(value, "center") == 0) return TabValueType::Center;
+  if (std::strcmp(value, "clear") == 0) return TabValueType::Clear;
+  if (std::strcmp(value, "decimal") == 0) return TabValueType::Decimal;
+  if (std::strcmp(value, "end") == 0) return TabValueType::End;
+  if (std::strcmp(value, "right") == 0) return TabValueType::Right;
+  if (std::strcmp(value, "num") == 0) return TabValueType::Num;
+  if (std::strcmp(value, "start") == 0) return TabValueType::Start;
+  return TabValueType::Left;
+}
+
+TabLeaderType tab_leader_from(const char* value) {
+  if (value == nullptr) {
+    return TabLeaderType::None;
+  }
+  if (std::strcmp(value, "dot") == 0) return TabLeaderType::Dot;
+  if (std::strcmp(value, "heavy") == 0) return TabLeaderType::Heavy;
+  if (std::strcmp(value, "hyphen") == 0) return TabLeaderType::Hyphen;
+  if (std::strcmp(value, "middleDot") == 0) return TabLeaderType::MiddleDot;
+  if (std::strcmp(value, "underscore") == 0) return TabLeaderType::Underscore;
+  return TabLeaderType::None;
+}
+
+LineSpacingType line_spacing_from(const char* value) {
+  if (value == nullptr) {
+    return LineSpacingType::Auto;
+  }
+  if (std::strcmp(value, "atLeast") == 0) return LineSpacingType::AtLeast;
+  if (std::strcmp(value, "exact") == 0) return LineSpacingType::Exact;
+  return LineSpacingType::Auto;
+}
+
+SectionType section_type_from(const char* value) {
+  if (value == nullptr) {
+    return SectionType::NextPage;
+  }
+  if (std::strcmp(value, "nextColumn") == 0) return SectionType::NextColumn;
+  if (std::strcmp(value, "continuous") == 0) return SectionType::Continuous;
+  if (std::strcmp(value, "evenPage") == 0) return SectionType::EvenPage;
+  if (std::strcmp(value, "oddPage") == 0) return SectionType::OddPage;
+  return SectionType::NextPage;
+}
+
+DocGridType doc_grid_type_from(const char* value) {
+  if (value == nullptr) {
+    return DocGridType::Default;
+  }
+  if (std::strcmp(value, "lines") == 0) return DocGridType::Lines;
+  if (std::strcmp(value, "linesAndChars") == 0) return DocGridType::LinesAndChars;
+  if (std::strcmp(value, "snapToChars") == 0) return DocGridType::SnapToChars;
+  return DocGridType::Default;
+}
+
+TextDirectionType text_direction_from(const char* value) {
+  if (value == nullptr) {
+    return TextDirectionType::Lr;
+  }
+  if (std::strcmp(value, "lrV") == 0) return TextDirectionType::LrV;
+  if (std::strcmp(value, "rl") == 0) return TextDirectionType::Rl;
+  if (std::strcmp(value, "rlV") == 0) return TextDirectionType::RlV;
+  if (std::strcmp(value, "tb") == 0) return TextDirectionType::Tb;
+  if (std::strcmp(value, "tbV") == 0) return TextDirectionType::TbV;
+  if (std::strcmp(value, "tbRlV") == 0) return TextDirectionType::TbRlV;
+  if (std::strcmp(value, "tbRl") == 0) return TextDirectionType::TbRl;
+  if (std::strcmp(value, "btLr") == 0) return TextDirectionType::BtLr;
+  if (std::strcmp(value, "lrTbV") == 0) return TextDirectionType::LrTbV;
+  return TextDirectionType::Lr;
+}
+
+VertAlignType vert_align_from(const char* value) {
+  if (value == nullptr) {
+    return VertAlignType::Baseline;
+  }
+  if (std::strcmp(value, "superscript") == 0) return VertAlignType::SuperScript;
+  if (std::strcmp(value, "subscript") == 0) return VertAlignType::SubScript;
+  return VertAlignType::Baseline;
+}
+
+HeaderFooterType header_footer_type_from(const char* value) {
+  if (value == nullptr) {
+    return HeaderFooterType::Default;
+  }
+  if (std::strcmp(value, "first") == 0) return HeaderFooterType::First;
+  if (std::strcmp(value, "even") == 0) return HeaderFooterType::Even;
+  return HeaderFooterType::Default;
+}
+
+// Table enums. Every one of them covers the full writer vocabulary; an
+// attribute value the model cannot represent falls back to the value the
+// corresponding type defaults to.
+
+/// `w:val` of a border element (ST_Border).
+BorderType border_type_from(const char* value) {
+  if (value == nullptr) {
+    return BorderType::Single;
+  }
+  if (std::strcmp(value, "nil") == 0) return BorderType::Nil;
+  if (std::strcmp(value, "none") == 0) return BorderType::None;
+  if (std::strcmp(value, "thick") == 0) return BorderType::Thick;
+  if (std::strcmp(value, "double") == 0) return BorderType::Double;
+  if (std::strcmp(value, "dotted") == 0) return BorderType::Dotted;
+  if (std::strcmp(value, "dashed") == 0) return BorderType::Dashed;
+  if (std::strcmp(value, "dotDash") == 0) return BorderType::DotDash;
+  if (std::strcmp(value, "dotDotDash") == 0) return BorderType::DotDotDash;
+  if (std::strcmp(value, "triple") == 0) return BorderType::Triple;
+  if (std::strcmp(value, "thinThickSmallGap") == 0) {
+    return BorderType::ThinThickSmallGap;
+  }
+  if (std::strcmp(value, "thickThinSmallGap") == 0) {
+    return BorderType::ThickThinSmallGap;
+  }
+  if (std::strcmp(value, "thinThickThinSmallGap") == 0) {
+    return BorderType::ThinThickThinSmallGap;
+  }
+  if (std::strcmp(value, "thinThickMediumGap") == 0) {
+    return BorderType::ThinThickMediumGap;
+  }
+  if (std::strcmp(value, "thickThinMediumGap") == 0) {
+    return BorderType::ThickThinMediumGap;
+  }
+  if (std::strcmp(value, "thinThickThinMediumGap") == 0) {
+    return BorderType::ThinThickThinMediumGap;
+  }
+  if (std::strcmp(value, "thinThickLargeGap") == 0) {
+    return BorderType::ThinThickLargeGap;
+  }
+  if (std::strcmp(value, "thickThinLargeGap") == 0) {
+    return BorderType::ThickThinLargeGap;
+  }
+  if (std::strcmp(value, "thinThickThinLargeGap") == 0) {
+    return BorderType::ThinThickThinLargeGap;
+  }
+  if (std::strcmp(value, "wave") == 0) return BorderType::Wave;
+  if (std::strcmp(value, "doubleWave") == 0) return BorderType::DoubleWave;
+  if (std::strcmp(value, "dashSmallGap") == 0) return BorderType::DashSmallGap;
+  if (std::strcmp(value, "dashDotStroked") == 0) {
+    return BorderType::DashDotStroked;
+  }
+  if (std::strcmp(value, "threeDEmboss") == 0) return BorderType::ThreeDEmboss;
+  if (std::strcmp(value, "threeDEngrave") == 0) {
+    return BorderType::ThreeDEngrave;
+  }
+  if (std::strcmp(value, "outset") == 0) return BorderType::Outset;
+  if (std::strcmp(value, "inset") == 0) return BorderType::Inset;
+  return BorderType::Single;
+}
+
+/// `w:type` of a width element. `fallback` is the model default of whatever
+/// stores the result: a document that leaves the attribute out has to keep it.
+/// (docx-rs falls back to `auto` everywhere, which is the `TableWidth` default
+/// and therefore the same value for `w:tblW`.)
+WidthType width_type_from(const char* value, WidthType fallback) {
+  if (value == nullptr) {
+    return fallback;
+  }
+  if (std::strcmp(value, "dxa") == 0) return WidthType::Dxa;
+  if (std::strcmp(value, "auto") == 0) return WidthType::Auto;
+  if (std::strcmp(value, "pct") == 0) return WidthType::Pct;
+  if (std::strcmp(value, "nil") == 0) return WidthType::Nil;
+  return fallback;
+}
+
+TableAlignmentType table_alignment_from(const char* value) {
+  if (value == nullptr) {
+    return TableAlignmentType::Left;
+  }
+  if (std::strcmp(value, "center") == 0) return TableAlignmentType::Center;
+  if (std::strcmp(value, "right") == 0) return TableAlignmentType::Right;
+  // Strict-OOXML spellings of the same two edges.
+  if (std::strcmp(value, "start") == 0) return TableAlignmentType::Left;
+  if (std::strcmp(value, "end") == 0) return TableAlignmentType::Right;
+  return TableAlignmentType::Left;
+}
+
+TableLayoutType table_layout_from(const char* value) {
+  if (value == nullptr) {
+    return TableLayoutType::Fixed;
+  }
+  if (std::strcmp(value, "autofit") == 0) return TableLayoutType::Autofit;
+  return TableLayoutType::Fixed;
+}
+
+HeightRule height_rule_from(const char* value) {
+  if (value == nullptr) {
+    // `TableRowProperty::build_to` falls back to `atLeast` for a row height
+    // whose rule was never set, so an absent `w:hRule` means the same here.
+    return HeightRule::AtLeast;
+  }
+  if (std::strcmp(value, "auto") == 0) return HeightRule::Auto;
+  if (std::strcmp(value, "exact") == 0) return HeightRule::Exact;
+  return HeightRule::AtLeast;
+}
+
+VAlignType v_align_from(const char* value) {
+  if (value == nullptr) {
+    return VAlignType::Top;
+  }
+  if (std::strcmp(value, "center") == 0) return VAlignType::Center;
+  if (std::strcmp(value, "bottom") == 0) return VAlignType::Bottom;
+  return VAlignType::Top;
+}
+
+VMergeType v_merge_from(const char* value) {
+  // `<w:vMerge />` without a value is the "continue the cell above" form.
+  if (value == nullptr) {
+    return VMergeType::Continue;
+  }
+  if (std::strcmp(value, "restart") == 0) return VMergeType::Restart;
+  return VMergeType::Continue;
+}
+
+// ---------------------------------------------------------------------------
+// Relationships (`word/_rels/document.xml.rels`, `word/_rels/headerN.xml.rels`)
+// ---------------------------------------------------------------------------
+
+/// One `<Relationship>` entry: the pieces the reader consumes.
+struct Relationship {
+  Relationship() = default;
+  Relationship(std::string id_, std::string type_, std::string target_)
+      : id(std::move(id_)), type(std::move(type_)), target(std::move(target_)) {}
+
+  std::string id;
+  std::string type;
+  std::string target;
+};
+
+/// Id -> relationship, preserving part order.
+///
+/// `word:hyperlink r:id` / `r:id` in a section reference resolve through this.
+/// A later entry with the same id replaces the earlier one, like the OPC spec
+/// requires ids to be unique.
+class RelationshipMap {
+ public:
+  void add(const Relationship& relationship) {
+    std::map<std::string, std::size_t>::iterator it = by_id_.find(relationship.id);
+    if (it != by_id_.end()) {
+      entries_[it->second] = relationship;
+      return;
+    }
+    by_id_.insert(std::make_pair(relationship.id, entries_.size()));
+    entries_.push_back(relationship);
+  }
+
+  /// Relationship for `id`, or nullptr when it does not exist.
+  const Relationship* find(const std::string& id) const {
+    std::map<std::string, std::size_t>::const_iterator it = by_id_.find(id);
+    return it == by_id_.end() ? nullptr : &entries_[it->second];
+  }
+
+  const std::vector<Relationship>& entries() const { return entries_; }
+
+ private:
+  std::vector<Relationship> entries_;
+  std::map<std::string, std::size_t> by_id_;
+};
+
+void parse_rels_xml(const std::string& xml, const char* part, RelationshipMap& out) {
+  pugi::xml_document document;
+  load_part(xml, part, document);
+  pugi::xml_node root = document.document_element();
+  if (std::strcmp(root.name(), "Relationships") != 0) {
+    // Not a relationships part after all: skip it rather than fail the read.
+    return;
+  }
+  for (pugi::xml_node el = root.first_child(); el; el = el.next_sibling()) {
+    if (std::strcmp(el.name(), "Relationship") != 0) {
+      continue;
+    }
+    Relationship relationship(attr_string(el, "Id"), attr_string(el, "Type"),
+                              attr_string(el, "Target"));
+    if (!relationship.id.empty()) {
+      out.add(relationship);
     }
   }
-  return false;
 }
 
+// ---------------------------------------------------------------------------
+// Media (inline pictures)
+// ---------------------------------------------------------------------------
+
+/// The archive plus the relationship map of the part being parsed, needed to
+/// turn an `<a:blip r:embed="…"/>` back into image bytes.
+///
+/// Body content resolves its ids through `word/_rels/document.xml.rels`, a
+/// header/footer through its own `word/_rels/headerN.xml.rels`.
+struct MediaResolver {
+  ZipReader* zip = nullptr;
+  const RelationshipMap* rels = nullptr;
+};
+
+/// `media/image1.png` -> `word/media/image1.png`; an absolute OPC target
+/// (`/word/media/image1.png`) is already package-rooted.
+std::string media_part_name(const std::string& target) {
+  if (target.empty()) {
+    return target;
+  }
+  if (target[0] == '/') {
+    return target.substr(1);
+  }
+  return "word/" + target;
+}
+
+/// Resolve `r:embed` to the encoded image bytes. False when the id, the
+/// relationship or the media part behind it is missing.
+bool read_media_bytes(const MediaResolver& media, const std::string& rid,
+                      std::string& out) {
+  if (media.zip == nullptr || media.rels == nullptr) {
+    return false;
+  }
+  const Relationship* relationship = media.rels->find(rid);
+  if (relationship == nullptr) {
+    return false;
+  }
+  const std::string part = media_part_name(relationship->target);
+  if (part.empty() || !media.zip->has(part)) {
+    return false;
+  }
+  try {
+    out = media.zip->read(part);
+  } catch (const std::exception&) {
+    return false;
+  }
+  return !out.empty();
+}
+
+/// First descendant with the given qualified name, depth first.
+pugi::xml_node find_descendant(pugi::xml_node node, const char* name) {
+  for (pugi::xml_node child = node.first_child(); child; child = child.next_sibling()) {
+    if (std::strcmp(child.name(), name) == 0) {
+      return child;
+    }
+    const pugi::xml_node found = find_descendant(child, name);
+    if (found) {
+      return found;
+    }
+  }
+  return pugi::xml_node();
+}
+
+/// Everything a `<w:drawing>` yields that `Pic` can carry.
+struct InlinePicture {
+  bool valid = false;
+  std::string rid;
+  std::string data;
+  std::uint32_t width = 0;
+  std::uint32_t height = 0;
+  bool has_rotation = false;
+  int rotation = 0;
+};
+
+/// `<w:drawing>` -> inline picture.
+///
+/// Only the inline case is modelled (`Drawing` wraps `wp:inline`; there is no
+/// floating-image representation), so an anchored drawing is skipped rather
+/// than silently reflowed. Everything unresolvable - no `wp:inline`, no
+/// `pic:pic`, no `r:embed`, a relationship that does not point at a media part,
+/// no geometry - also yields an invalid picture and is skipped, never thrown.
+InlinePicture parse_inline_picture(pugi::xml_node drawing, const MediaResolver& media) {
+  InlinePicture picture;
+
+  const pugi::xml_node inline_node = find_descendant(drawing, "wp:inline");
+  if (!inline_node) {
+    return picture;
+  }
+  const pugi::xml_node picture_node = find_descendant(inline_node, "pic:pic");
+  if (!picture_node) {
+    return picture;
+  }
+
+  const pugi::xml_node blip = find_descendant(picture_node, "a:blip");
+  const char* embed = blip ? attr(blip, "r:embed") : nullptr;
+  if (embed == nullptr || *embed == '\0') {
+    return picture;
+  }
+
+  std::string data;
+  if (!read_media_bytes(media, embed, data)) {
+    return picture;
+  }
+
+  // `wp:extent` is the display size in EMU (20.4.2.7). A few producers only
+  // write the picture transform's `a:ext`, so fall back to that.
+  pugi::xml_node extent = find_descendant(inline_node, "wp:extent");
+  const pugi::xml_node shape = find_descendant(picture_node, "pic:spPr");
+  if (!extent && shape) {
+    extent = find_descendant(shape, "a:ext");
+  }
+  const char* cx = extent ? attr(extent, "cx") : nullptr;
+  const char* cy = extent ? attr(extent, "cy") : nullptr;
+  if (cx == nullptr || cy == nullptr) {
+    return picture;
+  }
+
+  picture.valid = true;
+  picture.rid = embed;
+  picture.data = std::move(data);
+  picture.width = static_cast<std::uint32_t>(std::strtoul(cx, nullptr, 10));
+  picture.height = static_cast<std::uint32_t>(std::strtoul(cy, nullptr, 10));
+
+  // Rotation is stored in 1/60000 of a degree, exactly like `Pic::rotation`.
+  const pugi::xml_node transform =
+      shape ? find_descendant(shape, "a:xfrm") : pugi::xml_node();
+  if (const char* rotation = transform ? attr(transform, "rot") : nullptr) {
+    picture.has_rotation = true;
+    picture.rotation = std::atoi(rotation);
+  }
+  return picture;
+}
+
+// ---------------------------------------------------------------------------
+// Run properties
+// ---------------------------------------------------------------------------
+
+/// Map `<w:rPr>` onto `RunProperty`.
+///
+/// Covers every element `RunProperty::build_to` can emit, so formatting written
+/// by this library (or by docx-rs) survives a round trip. Anything else - `w:lang`,
+/// `w:noProof`, ... - has no counterpart in the model and is skipped.
 void parse_run_property(pugi::xml_node rpr, RunProperty& property) {
   for (pugi::xml_node el = rpr.first_child(); el; el = el.next_sibling()) {
     const char* name = el.name();
-    if (std::strcmp(name, "w:b") == 0 && !has_child(el, "w:val")) {
-      property.bold();
+    if (std::strcmp(name, "w:b") == 0) {
+      if (toggle_value(el)) {
+        property.bold();
+      } else {
+        property.disable_bold();
+      }
     } else if (std::strcmp(name, "w:i") == 0) {
-      property.italic();
+      if (toggle_value(el)) {
+        property.italic();
+      } else {
+        property.disable_italic();
+      }
     } else if (std::strcmp(name, "w:u") == 0) {
       const char* val = attr(el, "w:val");
       property.underline(val != nullptr ? val : "single");
     } else if (std::strcmp(name, "w:strike") == 0) {
-      property.strike();
+      if (toggle_value(el)) {
+        property.strike();
+      }
+    } else if (std::strcmp(name, "w:dstrike") == 0) {
+      if (toggle_value(el)) {
+        property.dstrike();
+      }
+    } else if (std::strcmp(name, "w:caps") == 0) {
+      if (toggle_value(el)) {
+        property.caps();
+      }
+    } else if (std::strcmp(name, "w:vanish") == 0) {
+      if (toggle_value(el)) {
+        property.vanish();
+      }
+    } else if (std::strcmp(name, "w:specVanish") == 0) {
+      if (toggle_value(el)) {
+        property.spec_vanish();
+      }
     } else if (std::strcmp(name, "w:sz") == 0) {
       const char* val = attr(el, "w:val");
       if (val != nullptr) {
+        // `size()` sets both `w:sz` and `w:szCs`, matching docx-rs; a following
+        // `w:szCs` overrides the complex-script half.
         property.size(static_cast<std::uint32_t>(std::atoi(val)));
+      }
+    } else if (std::strcmp(name, "w:szCs") == 0) {
+      const char* val = attr(el, "w:val");
+      if (val != nullptr) {
+        property.size_cs(static_cast<std::uint32_t>(std::atoi(val)));
       }
     } else if (std::strcmp(name, "w:color") == 0) {
       const char* val = attr(el, "w:val");
@@ -52,24 +672,50 @@ void parse_run_property(pugi::xml_node rpr, RunProperty& property) {
       if (val != nullptr) {
         property.highlight(val);
       }
+    } else if (std::strcmp(name, "w:rStyle") == 0) {
+      const char* val = attr(el, "w:val");
+      if (val != nullptr) {
+        property.style(val);
+      }
+    } else if (std::strcmp(name, "w:vertAlign") == 0) {
+      property.vert_align(vert_align_from(attr(el, "w:val")));
+    } else if (std::strcmp(name, "w:spacing") == 0) {
+      const char* val = attr(el, "w:val");
+      if (val != nullptr) {
+        property.spacing(std::atoi(val));
+      }
     } else if (std::strcmp(name, "w:rFonts") == 0) {
       RunFonts fonts;
       if (const char* v = attr(el, "w:ascii")) fonts.ascii(v);
       if (const char* v = attr(el, "w:hAnsi")) fonts.hi_ansi(v);
       if (const char* v = attr(el, "w:eastAsia")) fonts.east_asia(v);
       if (const char* v = attr(el, "w:cs")) fonts.cs(v);
+      if (const char* v = attr(el, "w:asciiTheme")) fonts.ascii_theme(v);
+      if (const char* v = attr(el, "w:hAnsiTheme")) fonts.hi_ansi_theme(v);
+      if (const char* v = attr(el, "w:eastAsiaTheme")) fonts.east_asia_theme(v);
+      // docx-rs spells the complex-script theme slot `w:cstheme`.
+      if (const char* v = attr(el, "w:cstheme")) fonts.cs_theme(v);
       if (const char* v = attr(el, "w:hint")) fonts.hint(v);
       property.fonts(fonts);
+    } else if (std::strcmp(name, "w:shd") == 0) {
+      Shading shading(attr_string(el, "w:val"), attr_string(el, "w:color"),
+                      attr_string(el, "w:fill"));
+      property.shading(shading);
     }
   }
 }
 
-void parse_run(pugi::xml_node rnode, Run& run) {
+/// Parse a run's inline children. `w:commentRangeStart`, `w:commentRangeEnd` and
+/// `w:footnoteReference` live inside runs in this model (docx-rs puts them in
+/// `RunChild`), which is where the writer emits them.
+void parse_run(pugi::xml_node rnode, const MediaResolver& media, Run& run) {
   RunProperty property;
+  bool has_property = false;
   for (pugi::xml_node el = rnode.first_child(); el; el = el.next_sibling()) {
     const char* name = el.name();
     if (std::strcmp(name, "w:rPr") == 0) {
       parse_run_property(el, property);
+      has_property = true;
     } else if (std::strcmp(name, "w:t") == 0) {
       run.add_text(Text(text_of(el)));
     } else if (std::strcmp(name, "w:br") == 0) {
@@ -82,18 +728,143 @@ void parse_run(pugi::xml_node rnode, Run& run) {
         run.add_break(BreakType::TextWrapping);
       }
     } else if (std::strcmp(name, "w:tab") == 0) {
-      run.add_tab(Tab());
+      Tab tab;
+      if (const char* val = attr(el, "w:val")) tab.val(tab_value_from(val));
+      if (const char* leader = attr(el, "w:leader")) tab.leader(tab_leader_from(leader));
+      if (const char* pos = attr(el, "w:pos")) {
+        std::size_t value = 0;
+        if (parse_size(pos, value)) tab.pos(value);
+      }
+      run.add_tab(tab);
     } else if (std::strcmp(name, "w:cr") == 0) {
       run.add_carriage_return();
     } else if (std::strcmp(name, "w:noBreakHyphen") == 0) {
       run.add_no_break_hyphen();
     } else if (std::strcmp(name, "w:softHyphen") == 0) {
       run.add_soft_hyphen();
+    } else if (std::strcmp(name, "w:instrText") == 0) {
+      run.add_instr_text(text_of(el));
+    } else if (std::strcmp(name, "w:drawing") == 0) {
+      // `Run::add_image` is the only drawing form the model has; an inline
+      // picture whose media part cannot be resolved is dropped, not an error.
+      const InlinePicture picture = parse_inline_picture(el, media);
+      if (picture.valid) {
+        Pic pic(picture.rid, picture.data);
+        pic.size(picture.width, picture.height);
+        if (picture.has_rotation) {
+          pic.rotation(picture.rotation);
+        }
+        run.add_image(pic);
+      }
+    } else if (std::strcmp(name, "w:commentRangeStart") == 0) {
+      run.add_comment_range_start(static_cast<std::size_t>(attr_int(el, "w:id")));
+    } else if (std::strcmp(name, "w:commentRangeEnd") == 0) {
+      run.add_comment_range_end(static_cast<std::size_t>(attr_int(el, "w:id")));
+    } else if (std::strcmp(name, "w:footnoteReference") == 0) {
+      const int id = attr_int(el, "w:id");
+      if (id >= 0) {
+        // Word's separator footnotes use negative ids; they are package
+        // machinery and must not become run children.
+        run.add_footnote_reference(static_cast<std::size_t>(id));
+      }
     }
+    // Floating (`wp:anchor`) drawings, field instructions without a `w:t`,
+    // `w:object`, ... have no model counterpart and are skipped.
   }
-  run.set_property(property);
+  if (has_property) {
+    run.set_property(property);
+  }
 }
 
+// ---------------------------------------------------------------------------
+// Paragraph properties
+// ---------------------------------------------------------------------------
+
+/// `<w:ind .../>` - every attribute `Indent::build_to` can emit.
+Indent parse_indent(pugi::xml_node node) {
+  Indent indent;
+  if (const char* v = attr(node, "w:left")) indent.start(std::atoi(v));
+  if (const char* v = attr(node, "w:right")) indent.end(std::atoi(v));
+  if (const char* v = attr(node, "w:leftChars")) indent.start_chars(std::atoi(v));
+  if (const char* v = attr(node, "w:rightChars")) indent.end_chars(std::atoi(v));
+  if (const char* v = attr(node, "w:hangingChars")) indent.hanging_chars(std::atoi(v));
+  if (const char* v = attr(node, "w:firstLineChars")) {
+    indent.first_line_chars(std::atoi(v));
+  }
+  if (const char* hanging = attr(node, "w:hanging")) {
+    indent.special_indent(SpecialIndentType::hanging(std::atoi(hanging)));
+  } else if (const char* first_line = attr(node, "w:firstLine")) {
+    indent.special_indent(SpecialIndentType::first_line(std::atoi(first_line)));
+  }
+  return indent;
+}
+
+/// `<w:spacing .../>` in its paragraph flavour (`LineSpacing`).
+LineSpacing parse_line_spacing(pugi::xml_node node) {
+  LineSpacing spacing;
+  if (const char* v = attr(node, "w:before")) {
+    spacing.before(static_cast<std::uint32_t>(std::atoi(v)));
+  }
+  if (const char* v = attr(node, "w:after")) {
+    spacing.after(static_cast<std::uint32_t>(std::atoi(v)));
+  }
+  if (const char* v = attr(node, "w:beforeLines")) {
+    spacing.before_lines(static_cast<std::uint32_t>(std::atoi(v)));
+  }
+  if (const char* v = attr(node, "w:afterLines")) {
+    spacing.after_lines(static_cast<std::uint32_t>(std::atoi(v)));
+  }
+  if (const char* v = attr(node, "w:line")) spacing.line(std::atoi(v));
+  if (const char* v = attr(node, "w:lineRule")) {
+    spacing.line_rule(line_spacing_from(v));
+  }
+  return spacing;
+}
+
+/// `<w:numPr>`: `ilvl` + `numId` (the writer emits `numId` first, the reader
+/// does not care about the order).
+NumberingProperty parse_numbering_property(pugi::xml_node node) {
+  std::size_t ilvl = 0;
+  std::size_t num_id = 0;
+  for (pugi::xml_node el = node.first_child(); el; el = el.next_sibling()) {
+    const char* name = el.name();
+    if (std::strcmp(name, "w:ilvl") == 0) {
+      ilvl = static_cast<std::size_t>(attr_int(el, "w:val"));
+    } else if (std::strcmp(name, "w:numId") == 0) {
+      num_id = static_cast<std::size_t>(attr_int(el, "w:val"));
+    }
+  }
+  return NumberingProperty(ilvl, num_id);
+}
+
+/// `<w:tabs>` - the tab stop list of a paragraph.
+std::vector<Tab> parse_tabs(pugi::xml_node node) {
+  std::vector<Tab> tabs;
+  for (pugi::xml_node el = node.first_child(); el; el = el.next_sibling()) {
+    if (std::strcmp(el.name(), "w:tab") != 0) {
+      continue;
+    }
+    Tab tab;
+    if (const char* val = attr(el, "w:val")) tab.val(tab_value_from(val));
+    if (const char* leader = attr(el, "w:leader")) tab.leader(tab_leader_from(leader));
+    if (const char* pos = attr(el, "w:pos")) {
+      // `Tab::pos` is unsigned; Word writes negative stops for some hanging
+      // indents, and those cannot be represented, so the stop is dropped.
+      std::size_t value = 0;
+      if (!parse_size(pos, value)) {
+        continue;
+      }
+      tab.pos(value);
+    }
+    tabs.push_back(tab);
+  }
+  return tabs;
+}
+
+/// Map `<w:pPr>` onto `ParagraphProperty`.
+///
+/// A `w:sectPr` nested in a paragraph is a section break; the model carries one
+/// section property only, so it is skipped here and handled at the body level.
 void parse_paragraph_property(pugi::xml_node ppr, ParagraphProperty& property) {
   for (pugi::xml_node el = ppr.first_child(); el; el = el.next_sibling()) {
     const char* name = el.name();
@@ -103,30 +874,111 @@ void parse_paragraph_property(pugi::xml_node ppr, ParagraphProperty& property) {
         property.style(val);
       }
     } else if (std::strcmp(name, "w:jc") == 0) {
-      const char* val = attr(el, "w:val");
-      if (val != nullptr) {
-        if (std::strcmp(val, "center") == 0) property.alignment(AlignmentType::Center);
-        else if (std::strcmp(val, "right") == 0) property.alignment(AlignmentType::Right);
-        else if (std::strcmp(val, "both") == 0) property.alignment(AlignmentType::Both);
-        else if (std::strcmp(val, "distribute") == 0) property.alignment(AlignmentType::Distribute);
-        else property.alignment(AlignmentType::Left);
-      }
+      property.alignment(alignment_from(attr(el, "w:val")));
     } else if (std::strcmp(name, "w:outlineLvl") == 0) {
       const char* val = attr(el, "w:val");
       if (val != nullptr) {
         property.outline_lvl(static_cast<std::size_t>(std::atoi(val)));
       }
     } else if (std::strcmp(name, "w:keepNext") == 0) {
-      property.keep_next();
+      if (toggle_value(el)) property.keep_next();
     } else if (std::strcmp(name, "w:keepLines") == 0) {
-      property.keep_lines();
+      if (toggle_value(el)) property.keep_lines();
     } else if (std::strcmp(name, "w:pageBreakBefore") == 0) {
-      property.page_break_before();
+      if (toggle_value(el)) property.page_break_before();
+    } else if (std::strcmp(name, "w:bidi") == 0) {
+      if (toggle_value(el)) property.bidi();
+    } else if (std::strcmp(name, "w:widowControl") == 0) {
+      property.widow_control(toggle_value(el));
+    } else if (std::strcmp(name, "w:numPr") == 0) {
+      property.numbering_property(parse_numbering_property(el));
+    } else if (std::strcmp(name, "w:ind") == 0) {
+      property.indent(parse_indent(el));
+    } else if (std::strcmp(name, "w:spacing") == 0) {
+      property.line_spacing(parse_line_spacing(el));
+    } else if (std::strcmp(name, "w:tabs") == 0) {
+      const std::vector<Tab> tabs = parse_tabs(el);
+      if (!tabs.empty()) {
+        property.tabs(tabs);
+      }
+    } else if (std::strcmp(name, "w:rPr") == 0) {
+      RunProperty run_property;
+      parse_run_property(el, run_property);
+      property.run_property(run_property);
     }
   }
 }
 
-Paragraph parse_paragraph(pugi::xml_node pnode) {
+// ---------------------------------------------------------------------------
+// Hyperlinks
+// ---------------------------------------------------------------------------
+
+/// Build the run list of a `<w:hyperlink>` / paragraph child list.
+void append_runs(pugi::xml_node node, const MediaResolver& media,
+                 std::vector<Run>& runs) {
+  for (pugi::xml_node el = node.first_child(); el; el = el.next_sibling()) {
+    if (std::strcmp(el.name(), "w:r") == 0) {
+      Run run;
+      parse_run(el, media, run);
+      runs.push_back(run);
+    }
+  }
+}
+
+/// `<w:hyperlink r:id="..." w:history="1">` (external) or
+/// `<w:hyperlink w:anchor="...">` (internal bookmark).
+///
+/// The relationship id is resolved through `word/_rels/document.xml.rels` (or
+/// the header/footer rels) to the target URL. `Hyperlink` allocates its own
+/// relationship id, and `Docx::build()` regenerates `document.xml.rels` from the
+/// model, so the rebuilt package stays consistent. When the id cannot be
+/// resolved the runs are kept as plain paragraph content instead of dropping
+/// the text.
+void parse_hyperlink(pugi::xml_node node, const MediaResolver& media,
+                     Paragraph& paragraph) {
+  static const RelationshipMap kNoRelationships;
+  const RelationshipMap& rels = media.rels != nullptr ? *media.rels : kNoRelationships;
+
+  const char* anchor = attr(node, "w:anchor");
+  if (anchor != nullptr) {
+    Hyperlink link(anchor, HyperlinkType::Anchor);
+    std::vector<Run> runs;
+    append_runs(node, media, runs);
+    for (std::size_t i = 0; i < runs.size(); ++i) {
+      link.add_run(std::move(runs[i]));
+    }
+    paragraph.add_hyperlink(std::move(link));
+    return;
+  }
+
+  const char* rid = attr(node, "r:id");
+  const Relationship* relationship = rid != nullptr ? rels.find(rid) : nullptr;
+  if (relationship == nullptr) {
+    std::vector<Run> runs;
+    append_runs(node, media, runs);
+    for (std::size_t i = 0; i < runs.size(); ++i) {
+      paragraph.add_run(std::move(runs[i]));
+    }
+    return;
+  }
+
+  Hyperlink link(relationship->target, HyperlinkType::External);
+  // Keep the source relationship id: the rebuilt `document.xml.rels` must line up
+  // with the `r:id` this paragraph now carries.
+  link.rid(rid);
+  std::vector<Run> runs;
+  append_runs(node, media, runs);
+  for (std::size_t i = 0; i < runs.size(); ++i) {
+    link.add_run(std::move(runs[i]));
+  }
+  paragraph.add_hyperlink(std::move(link));
+}
+
+// ---------------------------------------------------------------------------
+// Paragraphs
+// ---------------------------------------------------------------------------
+
+Paragraph parse_paragraph(pugi::xml_node pnode, const MediaResolver& media) {
   Paragraph paragraph;
   const char* para_id = attr(pnode, "w14:paraId");
   if (para_id != nullptr) {
@@ -141,8 +993,10 @@ Paragraph parse_paragraph(pugi::xml_node pnode) {
       paragraph.property() = property;
     } else if (std::strcmp(name, "w:r") == 0) {
       Run run;
-      parse_run(el, run);
-      paragraph.add_run(run);
+      parse_run(el, media, run);
+      paragraph.add_run(std::move(run));
+    } else if (std::strcmp(name, "w:hyperlink") == 0) {
+      parse_hyperlink(el, media, paragraph);
     } else if (std::strcmp(name, "w:bookmarkStart") == 0) {
       const char* id = attr(el, "w:id");
       const char* id_name = attr(el, "w:name");
@@ -155,12 +1009,445 @@ Paragraph parse_paragraph(pugi::xml_node pnode) {
       if (id != nullptr) {
         paragraph.add_bookmark_end(static_cast<std::size_t>(std::atoi(id)));
       }
+    } else if (std::strcmp(name, "w:commentRangeStart") == 0 ||
+               std::strcmp(name, "w:commentRangeEnd") == 0 ||
+               std::strcmp(name, "w:footnoteReference") == 0) {
+      // Word emits the comment/footnote markers as paragraph-level siblings of
+      // the runs; this model carries them inside a run, so wrap one.
+      Run run;
+      if (std::strcmp(name, "w:commentRangeStart") == 0) {
+        run.add_comment_range_start(static_cast<std::size_t>(attr_int(el, "w:id")));
+      } else if (std::strcmp(name, "w:commentRangeEnd") == 0) {
+        run.add_comment_range_end(static_cast<std::size_t>(attr_int(el, "w:id")));
+      } else {
+        const int id = attr_int(el, "w:id");
+        if (id < 0) {
+          continue;  // Word's separator footnotes carry negative ids
+        }
+        run.add_footnote_reference(static_cast<std::size_t>(id));
+      }
+      paragraph.add_run(std::move(run));
     }
   }
   return paragraph;
 }
 
-void parse_section_property(pugi::xml_node sect, SectionProperty& section) {
+// ---------------------------------------------------------------------------
+// Tables
+// ---------------------------------------------------------------------------
+//
+// `<w:tbl>` reads into the same property values this model writes, so a table
+// produced by this library round trips unchanged; a table produced by another
+// application is re-emitted in the canonical child order of `src/table.cpp`.
+// Every property element is optional - a missing `<w:tblPr>`, `<w:trPr>` or
+// `<w:tcPr>` is not an error - and a child without a counterpart in the model
+// is skipped.
+
+/// `w:w` of a width or margin element as a non-negative count. False when the
+/// attribute is absent or negative, which is when the model default is kept: a
+/// negative twip would wrap in the `std::size_t` target.
+bool read_width_value(pugi::xml_node node, std::size_t& out) {
+  const char* value = attr(node, "w:w");
+  return value != nullptr && parse_size(value, out);
+}
+
+/// One `<w:top w:w="55" w:type="dxa" />`-shaped cell margin.
+CellMargin parse_cell_margin(pugi::xml_node node) {
+  CellMargin margin;
+  std::size_t width = 0;
+  if (read_width_value(node, width)) {
+    margin.width = width;
+  }
+  margin.type = width_type_from(attr(node, "w:type"), margin.type);
+  return margin;
+}
+
+/// One side of `<w:tblBorders>` / `<w:tcBorders>`.
+///
+/// An attribute the element does not carry keeps the `TableBorder` default
+/// (single / 2 / 0 / 000000), which is the value `TableBorder::new` starts
+/// from. docx-rs `read_border` returns the same defaults except for `w:sz`,
+/// where it uses 4; the model default is kept here so the rebuilt border is the
+/// one the C++ type would have produced itself.
+TableBorder parse_table_border(pugi::xml_node node) {
+  TableBorder border;
+  if (const char* val = attr(node, "w:val")) {
+    border.border = border_type_from(val);
+  }
+  if (const char* sz = attr(node, "w:sz")) {
+    std::size_t size = 0;
+    if (parse_size(sz, size)) {
+      border.size = size;
+    }
+  }
+  if (const char* space = attr(node, "w:space")) {
+    std::size_t value = 0;
+    if (parse_size(space, value)) {
+      border.space = value;
+    }
+  }
+  if (const char* color = attr(node, "w:color")) {
+    border.color = color;
+  }
+  return border;
+}
+
+/// `<w:tblBorders>`: only the sides the element carries are set, so an empty
+/// `<w:tblBorders />` stays empty instead of growing the six default sides.
+///
+/// `w:start` / `w:end` are the Strict-OOXML spellings of left and right;
+/// `TableBorders` has no separate slots for them, so they land in the left and
+/// right side and are written back as `w:left` / `w:right`.
+TableBorders parse_table_borders(pugi::xml_node node) {
+  TableBorders borders = TableBorders::with_empty();
+  for (pugi::xml_node el = node.first_child(); el; el = el.next_sibling()) {
+    const char* name = el.name();
+    if (std::strcmp(name, "w:top") == 0) {
+      borders.top(parse_table_border(el));
+    } else if (std::strcmp(name, "w:left") == 0 ||
+               std::strcmp(name, "w:start") == 0) {
+      borders.left(parse_table_border(el));
+    } else if (std::strcmp(name, "w:bottom") == 0) {
+      borders.bottom(parse_table_border(el));
+    } else if (std::strcmp(name, "w:right") == 0 ||
+               std::strcmp(name, "w:end") == 0) {
+      borders.right(parse_table_border(el));
+    } else if (std::strcmp(name, "w:insideH") == 0) {
+      borders.inside_h(parse_table_border(el));
+    } else if (std::strcmp(name, "w:insideV") == 0) {
+      borders.inside_v(parse_table_border(el));
+    }
+    // `<w:tblBorders>` has no diagonal sides; `w:tl2br` / `w:tr2bl` are not
+    // part of `TableBorders` and are skipped.
+  }
+  return borders;
+}
+
+/// `<w:tcBorders>`: every side is optional. Unlike the table borders above, the
+/// cell borders have their own `start` / `end` slots, so the Strict spellings
+/// are kept instead of being rewritten as left and right.
+TableCellBorders parse_table_cell_borders(pugi::xml_node node) {
+  TableCellBorders borders = TableCellBorders::with_empty();
+  for (pugi::xml_node el = node.first_child(); el; el = el.next_sibling()) {
+    const char* name = el.name();
+    if (std::strcmp(name, "w:top") == 0) {
+      borders.top(parse_table_border(el));
+    } else if (std::strcmp(name, "w:start") == 0) {
+      borders.start(parse_table_border(el));
+    } else if (std::strcmp(name, "w:left") == 0) {
+      borders.left(parse_table_border(el));
+    } else if (std::strcmp(name, "w:bottom") == 0) {
+      borders.bottom(parse_table_border(el));
+    } else if (std::strcmp(name, "w:end") == 0) {
+      borders.end(parse_table_border(el));
+    } else if (std::strcmp(name, "w:right") == 0) {
+      borders.right(parse_table_border(el));
+    } else if (std::strcmp(name, "w:insideH") == 0) {
+      borders.inside_h(parse_table_border(el));
+    } else if (std::strcmp(name, "w:insideV") == 0) {
+      borders.inside_v(parse_table_border(el));
+    } else if (std::strcmp(name, "w:tl2br") == 0) {
+      borders.tl2br(parse_table_border(el));
+    } else if (std::strcmp(name, "w:tr2bl") == 0) {
+      borders.tr2bl(parse_table_border(el));
+    }
+  }
+  return borders;
+}
+
+/// `<w:tblCellMar>`: the table-wide cell margins.
+///
+/// `TableCellMargins` stores four required margins (top 0, left 55, bottom 0,
+/// right 55 by default) and always writes all four, so a side the element does
+/// not carry keeps the docx-rs default instead of disappearing.
+TableCellMargins parse_table_cell_margins(pugi::xml_node node) {
+  TableCellMargins margins;
+  for (pugi::xml_node el = node.first_child(); el; el = el.next_sibling()) {
+    const CellMargin margin = parse_cell_margin(el);
+    const char* name = el.name();
+    if (std::strcmp(name, "w:top") == 0) {
+      margins.top(margin.width, margin.type);
+    } else if (std::strcmp(name, "w:start") == 0) {
+      margins.start(margin.width, margin.type);
+    } else if (std::strcmp(name, "w:left") == 0) {
+      margins.left(margin.width, margin.type);
+    } else if (std::strcmp(name, "w:bottom") == 0) {
+      margins.bottom(margin.width, margin.type);
+    } else if (std::strcmp(name, "w:end") == 0) {
+      margins.end(margin.width, margin.type);
+    } else if (std::strcmp(name, "w:right") == 0) {
+      margins.right(margin.width, margin.type);
+    }
+  }
+  return margins;
+}
+
+/// `<w:tcMar>`: per-cell margin overrides. `CellMargins` is all-optional, so
+/// only the sides that are present are set and `<w:tcMar />` stays an empty
+/// element.
+CellMargins parse_cell_margins(pugi::xml_node node) {
+  CellMargins margins;
+  for (pugi::xml_node el = node.first_child(); el; el = el.next_sibling()) {
+    const CellMargin margin = parse_cell_margin(el);
+    const char* name = el.name();
+    if (std::strcmp(name, "w:top") == 0) {
+      margins.top(margin.width, margin.type);
+    } else if (std::strcmp(name, "w:start") == 0) {
+      margins.start(margin.width, margin.type);
+    } else if (std::strcmp(name, "w:left") == 0) {
+      margins.left(margin.width, margin.type);
+    } else if (std::strcmp(name, "w:bottom") == 0) {
+      margins.bottom(margin.width, margin.type);
+    } else if (std::strcmp(name, "w:end") == 0) {
+      margins.end(margin.width, margin.type);
+    } else if (std::strcmp(name, "w:right") == 0) {
+      margins.right(margin.width, margin.type);
+    }
+  }
+  return margins;
+}
+
+/// `<w:tblInd w:w="20" w:type="dxa" />`. The width type is kept even for `0`:
+/// LibreOffice writes `<w:tblInd w:w="0" w:type="dxa" />` and the model can
+/// carry it back unchanged (docx-rs drops a zero indent).
+TableIndent parse_table_indent(pugi::xml_node node) {
+  return TableIndent(attr_int(node, "w:w"),
+                     width_type_from(attr(node, "w:type"), WidthType::Dxa));
+}
+
+/// `<w:tblpPr>`: floating-table positioning, one attribute per field.
+TablePositionProperty parse_table_position(pugi::xml_node node) {
+  TablePositionProperty position;
+  if (const char* v = attr(node, "w:leftFromText")) {
+    position.left_from_text(std::atoi(v));
+  }
+  if (const char* v = attr(node, "w:rightFromText")) {
+    position.right_from_text(std::atoi(v));
+  }
+  if (const char* v = attr(node, "w:vertAnchor")) position.vertical_anchor(v);
+  if (const char* v = attr(node, "w:horzAnchor")) position.horizontal_anchor(v);
+  if (const char* v = attr(node, "w:tblpXSpec")) {
+    position.position_x_alignment(v);
+  }
+  if (const char* v = attr(node, "w:tblpYSpec")) {
+    position.position_y_alignment(v);
+  }
+  if (const char* v = attr(node, "w:tblpX")) position.position_x(std::atoi(v));
+  if (const char* v = attr(node, "w:tblpY")) position.position_y(std::atoi(v));
+  return position;
+}
+
+/// `<w:shd>`: docx-rs `Shading::default()` is `clear`/`auto`/`FFFFFF`, and the
+/// writer always emits all three attributes, so an attribute the element does
+/// not carry keeps that default.
+Shading parse_table_shading(pugi::xml_node node) {
+  const char* val = attr(node, "w:val");
+  const char* color = attr(node, "w:color");
+  const char* fill = attr(node, "w:fill");
+  return Shading(val != nullptr ? val : "clear",
+                 color != nullptr ? color : "auto",
+                 fill != nullptr ? fill : "FFFFFF");
+}
+
+/// `<w:tblPr>`.
+///
+/// Starts from `without_borders()` like docx-rs `TableProperty::read`: the six
+/// sides of `<w:tblBorders>` are opt-in, so a `<w:tblPr>` that never had them
+/// must not gain the default 2pt grid of `TableProperty::default()` on the way
+/// back out.
+TableProperty parse_table_property(pugi::xml_node node) {
+  TableProperty property = TableProperty::without_borders();
+  for (pugi::xml_node el = node.first_child(); el; el = el.next_sibling()) {
+    const char* name = el.name();
+    if (std::strcmp(name, "w:tblStyle") == 0) {
+      const char* val = attr(el, "w:val");
+      if (val != nullptr) {
+        property.style(val);
+      }
+    } else if (std::strcmp(name, "w:tblW") == 0) {
+      TableWidth width;
+      if (const char* value = attr(el, "w:w")) {
+        width.width = std::atoi(value);
+      }
+      width.type = width_type_from(attr(el, "w:type"), width.type);
+      property.width(width);
+    } else if (std::strcmp(name, "w:jc") == 0) {
+      property.alignment(table_alignment_from(attr(el, "w:val")));
+    } else if (std::strcmp(name, "w:tblBorders") == 0) {
+      property.borders(parse_table_borders(el));
+    } else if (std::strcmp(name, "w:tblCellMar") == 0) {
+      property.cell_margins(parse_table_cell_margins(el));
+    } else if (std::strcmp(name, "w:tblInd") == 0) {
+      property.indent(parse_table_indent(el));
+    } else if (std::strcmp(name, "w:tblLayout") == 0) {
+      const char* type = attr(el, "w:type");
+      if (type != nullptr) {
+        property.layout(table_layout_from(type));
+      }
+    } else if (std::strcmp(name, "w:tblpPr") == 0) {
+      property.position(parse_table_position(el));
+    }
+    // `w:tblLook`, `w:tblCaption`, `w:tblDescription`, `w:tblOverlap`,
+    // `w:tblStyleRowBandSize`, `w:tblStyleColBandSize`, `w:shd` and
+    // `w:tblPrChange` have no counterpart in `TableProperty` and are skipped.
+  }
+  return property;
+}
+
+/// `<w:trPr>`.
+TableRowProperty parse_table_row_property(pugi::xml_node node) {
+  TableRowProperty property;
+  for (pugi::xml_node el = node.first_child(); el; el = el.next_sibling()) {
+    const char* name = el.name();
+    if (std::strcmp(name, "w:cantSplit") == 0) {
+      // `w:val="0|false|off"` explicitly turns the constraint off again.
+      if (toggle_value(el)) {
+        property.cant_split();
+      }
+    } else if (std::strcmp(name, "w:trHeight") == 0) {
+      std::size_t height = 0;
+      if (parse_size(attr(el, "w:val"), height)) {
+        property.height(height, height_rule_from(attr(el, "w:hRule")));
+      }
+    } else if (std::strcmp(name, "w:tblHeader") == 0) {
+      if (toggle_value(el)) {
+        property.table_header();
+      }
+    } else if (std::strcmp(name, "w:jc") == 0) {
+      property.alignment(alignment_from(attr(el, "w:val")));
+    }
+    // `w:gridBefore`, `w:gridAfter`, `w:wBefore`, `w:wAfter`, `w:divId`,
+    // `w:hidden`, `w:ins`, `w:del` and `w:trPrChange` have no counterpart in
+    // `TableRowProperty` and are skipped.
+  }
+  return property;
+}
+
+/// `<w:tcPr>`.
+TableCellProperty parse_table_cell_property(pugi::xml_node node) {
+  TableCellProperty property;
+  for (pugi::xml_node el = node.first_child(); el; el = el.next_sibling()) {
+    const char* name = el.name();
+    if (std::strcmp(name, "w:tcW") == 0) {
+      TableCellWidth width;
+      if (const char* value = attr(el, "w:w")) {
+        width.width = std::atoi(value);
+      }
+      width.type = width_type_from(attr(el, "w:type"), width.type);
+      property.width(width);
+    } else if (std::strcmp(name, "w:tcBorders") == 0) {
+      property.borders(parse_table_cell_borders(el));
+    } else if (std::strcmp(name, "w:tcMar") == 0) {
+      property.margins(parse_cell_margins(el));
+    } else if (std::strcmp(name, "w:gridSpan") == 0) {
+      std::size_t span = 0;
+      if (parse_size(attr(el, "w:val"), span)) {
+        property.grid_span(span);
+      }
+    } else if (std::strcmp(name, "w:vMerge") == 0) {
+      property.vertical_merge(v_merge_from(attr(el, "w:val")));
+    } else if (std::strcmp(name, "w:vAlign") == 0) {
+      const char* val = attr(el, "w:val");
+      if (val != nullptr) {
+        property.vertical_align(v_align_from(val));
+      }
+    } else if (std::strcmp(name, "w:textDirection") == 0) {
+      const char* val = attr(el, "w:val");
+      if (val != nullptr) {
+        property.text_direction(text_direction_from(val));
+      }
+    } else if (std::strcmp(name, "w:shd") == 0) {
+      property.shading(parse_table_shading(el));
+    }
+    // `w:noWrap`, `w:tcFitText`, `w:hideMark`, `w:headers`, `w:cellIns`,
+    // `w:cellDel`, `w:cellMerge` and `w:tcPrChange` have no counterpart in
+    // `TableCellProperty` and are skipped.
+  }
+  return property;
+}
+
+/// `<w:tc>`: `<w:tcPr>` followed by the cell's block children.
+TableCell parse_table_cell(pugi::xml_node node, const MediaResolver& media) {
+  TableCell cell;
+  for (pugi::xml_node el = node.first_child(); el; el = el.next_sibling()) {
+    const char* name = el.name();
+    if (std::strcmp(name, "w:tcPr") == 0) {
+      cell.set_property(parse_table_cell_property(el));
+    } else if (std::strcmp(name, "w:p") == 0) {
+      // The paragraph mapping is the body one, so runs, formatting, hyperlinks
+      // and drawings inside a cell round trip exactly like body content.
+      cell.add_paragraph(parse_paragraph(el, media));
+    }
+    // A nested `<w:tbl>` cannot be represented: `TableCell` stores paragraphs
+    // only, and `DocumentChild` (the type that can hold a table) is body-only.
+    // `w:sdt`, `w:customXml`, `w:altChunk` and bookmark markers inside a cell
+    // are skipped the same way, so a cell whose only content was a table is
+    // rebuilt with the empty paragraph the writer adds for a cell without
+    // blocks.
+  }
+  return cell;
+}
+
+/// `<w:tr>`: `<w:trPr>` followed by the cells.
+TableRow parse_table_row(pugi::xml_node node, const MediaResolver& media) {
+  TableRow row;
+  for (pugi::xml_node el = node.first_child(); el; el = el.next_sibling()) {
+    const char* name = el.name();
+    if (std::strcmp(name, "w:trPr") == 0) {
+      row.set_property(parse_table_row_property(el));
+    } else if (std::strcmp(name, "w:tc") == 0) {
+      row.add_cell(parse_table_cell(el, media));
+    }
+    // `w:tblPrEx` (row-level property exceptions) and `w:customXml` are skipped.
+  }
+  return row;
+}
+
+/// `<w:tbl>`: `<w:tblPr>`, `<w:tblGrid>` / `<w:gridCol w:w>` and the rows, in
+/// that order.
+Table parse_table(pugi::xml_node node, const MediaResolver& media) {
+  Table table;
+  // docx-rs `Table::read` starts from `Table::without_borders()`: a table whose
+  // `<w:tblPr>` is missing altogether has no border grid either.
+  table.set_property(TableProperty::without_borders());
+
+  for (pugi::xml_node el = node.first_child(); el; el = el.next_sibling()) {
+    const char* name = el.name();
+    if (std::strcmp(name, "w:tblPr") == 0) {
+      table.set_property(parse_table_property(el));
+    } else if (std::strcmp(name, "w:tblGrid") == 0) {
+      for (pugi::xml_node col = el.first_child(); col; col = col.next_sibling()) {
+        if (std::strcmp(col.name(), "w:gridCol") != 0) {
+          continue;
+        }
+        // `Table::add_grid_column` always writes `w:type="dxa"`, so only the
+        // width is carried over.
+        table.add_grid_column(attr_int(col, "w:w"));
+      }
+    } else if (std::strcmp(name, "w:tr") == 0) {
+      table.add_row(parse_table_row(el, media));
+    }
+    // `w:customXml`, `w:sdt` and bookmark markers are block-level wrappers that
+    // `Table` cannot hold; they are skipped like any other unknown child.
+  }
+  return table;
+}
+
+// ---------------------------------------------------------------------------
+// Section properties
+// ---------------------------------------------------------------------------
+
+/// Header/footer references discovered while parsing the body, plus the
+/// package relationships needed to resolve them.
+struct ParseState {
+  RelationshipMap document_rels;
+  // `r:id` -> `w:type` for `w:headerReference` / `w:footerReference`.
+  std::map<std::string, HeaderFooterType> header_reference_types;
+  std::map<std::string, HeaderFooterType> footer_reference_types;
+};
+
+void parse_section_property(pugi::xml_node sect, SectionProperty& section,
+                            ParseState& state) {
   for (pugi::xml_node el = sect.first_child(); el; el = el.next_sibling()) {
     const char* name = el.name();
     if (std::strcmp(name, "w:pgSz") == 0) {
@@ -186,24 +1473,52 @@ void parse_section_property(pugi::xml_node sect, SectionProperty& section) {
       if (const char* v = attr(el, "w:footer")) margin.footer = std::atoi(v);
       if (const char* v = attr(el, "w:gutter")) margin.gutter = std::atoi(v);
       section.page_margin(margin);
+    } else if (std::strcmp(name, "w:cols") == 0) {
+      section.columns(static_cast<std::uint32_t>(attr_int(el, "w:space", 425)),
+                      static_cast<std::uint32_t>(attr_int(el, "w:num", 1)));
+    } else if (std::strcmp(name, "w:docGrid") == 0) {
+      DocGrid grid;
+      grid.type = doc_grid_type_from(attr(el, "w:type"));
+      grid.line_pitch = attr_int(el, "w:linePitch", 360);
+      section.doc_grid(grid);
+    } else if (std::strcmp(name, "w:textDirection") == 0) {
+      section.text_direction(text_direction_from(attr(el, "w:val")));
+    } else if (std::strcmp(name, "w:type") == 0) {
+      section.section_type(section_type_from(attr(el, "w:val")));
     } else if (std::strcmp(name, "w:titlePg") == 0) {
       section.title_pg();
+    } else if (std::strcmp(name, "w:headerReference") == 0) {
+      const char* rel_id = attr(el, "r:id");
+      if (rel_id != nullptr) {
+        state.header_reference_types[rel_id] =
+            header_footer_type_from(attr(el, "w:type"));
+      }
+    } else if (std::strcmp(name, "w:footerReference") == 0) {
+      const char* rel_id = attr(el, "r:id");
+      if (rel_id != nullptr) {
+        state.footer_reference_types[rel_id] =
+            header_footer_type_from(attr(el, "w:type"));
+      }
     }
+    // The section property regenerates its header/footer references from the
+    // attached parts when the package is written again, so the `r:id` values
+    // read above are only used to classify the parts (default/first/even).
   }
 }
 
-/// Parse a whole `word/document.xml` into the builder model.
-Docx parse_document_xml(const std::string& xml) {
-  pugi::xml_document document;
-  const pugi::xml_parse_result result = document.load_buffer(xml.data(), xml.size());
-  if (!result) {
-    throw ReadDocxError(std::string("cannot parse word/document.xml: ") + result.description());
-  }
+// ---------------------------------------------------------------------------
+// Body
+// ---------------------------------------------------------------------------
 
-  pugi::xml_node root = document.document_element();
-  if (std::strcmp(root.name(), "w:document") != 0) {
-    throw ReadDocxError("unexpected root element in word/document.xml");
-  }
+Docx parse_document_xml(ZipReader& zip, ParseState& state) {
+  const std::string xml = read_part(zip, kDocumentPart);
+  pugi::xml_document document;
+  load_part(xml, kDocumentPart, document);
+  pugi::xml_node root = root_of(document, "w:document", kDocumentPart);
+
+  MediaResolver media;
+  media.zip = &zip;
+  media.rels = &state.document_rels;
 
   Docx builder;
   docx::Document built;
@@ -215,10 +1530,26 @@ Docx parse_document_xml(const std::string& xml) {
     for (pugi::xml_node node = body.first_child(); node; node = node.next_sibling()) {
       const char* name = node.name();
       if (std::strcmp(name, "w:p") == 0) {
-        built.add_paragraph(parse_paragraph(node));
+        built.add_paragraph(parse_paragraph(node, media));
+      } else if (std::strcmp(name, "w:tbl") == 0) {
+        built.add_table(parse_table(node, media));
       } else if (std::strcmp(name, "w:sectPr") == 0) {
-        parse_section_property(node, built.section_property());
+        parse_section_property(node, built.section_property(), state);
+      } else if (std::strcmp(name, "w:bookmarkStart") == 0) {
+        const char* id = attr(node, "w:id");
+        const char* bookmark_name = attr(node, "w:name");
+        if (id != nullptr) {
+          built.add_bookmark_start(static_cast<std::size_t>(std::atoi(id)),
+                                   bookmark_name != nullptr ? bookmark_name : "");
+        }
+      } else if (std::strcmp(name, "w:bookmarkEnd") == 0) {
+        const char* id = attr(node, "w:id");
+        if (id != nullptr) {
+          built.add_bookmark_end(static_cast<std::size_t>(std::atoi(id)));
+        }
       }
+      // `w:sdt`, `w:customXml`, `w:altChunk`, `w:ins`, ... have no block-level
+      // counterpart in `Document` and are skipped.
     }
   }
 
@@ -226,22 +1557,539 @@ Docx parse_document_xml(const std::string& xml) {
   return builder;
 }
 
+// ---------------------------------------------------------------------------
+// Styles
+// ---------------------------------------------------------------------------
+
+void parse_run_property_default(pugi::xml_node node, RunPropertyDefault& out) {
+  for (pugi::xml_node el = node.first_child(); el; el = el.next_sibling()) {
+    if (std::strcmp(el.name(), "w:rPr") != 0) {
+      continue;
+    }
+    RunProperty property;
+    parse_run_property(el, property);
+    out.run_property(property);
+  }
+}
+
+void parse_paragraph_property_default(pugi::xml_node node,
+                                      ParagraphPropertyDefault& out) {
+  for (pugi::xml_node el = node.first_child(); el; el = el.next_sibling()) {
+    if (std::strcmp(el.name(), "w:pPr") != 0) {
+      continue;
+    }
+    ParagraphProperty property;
+    parse_paragraph_property(el, property);
+    out.paragraph_property(property);
+  }
+}
+
+void parse_doc_defaults(pugi::xml_node node, DocDefaults& out) {
+  RunPropertyDefault run_default;
+  ParagraphPropertyDefault paragraph_default;
+  for (pugi::xml_node el = node.first_child(); el; el = el.next_sibling()) {
+    const char* name = el.name();
+    if (std::strcmp(name, "w:rPrDefault") == 0) {
+      parse_run_property_default(el, run_default);
+    } else if (std::strcmp(name, "w:pPrDefault") == 0) {
+      parse_paragraph_property_default(el, paragraph_default);
+    }
+  }
+  out.run_property_default(run_default);
+  out.paragraph_property_default(paragraph_default);
+}
+
+/// One `<w:style>`.
+///
+/// `w:qFormat` is the one flag that needs care: `Style` defaults it to on (the
+/// docx-rs constructor does too), so an absent element means the caller set
+/// `q_format(false)` and has to be reconstructed as such, or the rebuilt part
+/// would grow a `w:qFormat` that was never there.
+Style parse_style(pugi::xml_node node) {
+  Style style(attr_string(node, "w:styleId"), style_type_from(attr(node, "w:type")));
+  if (attribute_true(node, "w:default")) {
+    style.default_style();
+  }
+
+  RunProperty run_property;
+  ParagraphProperty paragraph_property;
+  bool q_format = false;
+  for (pugi::xml_node el = node.first_child(); el; el = el.next_sibling()) {
+    const char* name = el.name();
+    if (std::strcmp(name, "w:name") == 0) {
+      style.name(attr_string(el, "w:val"));
+    } else if (std::strcmp(name, "w:basedOn") == 0) {
+      style.based_on(attr_string(el, "w:val"));
+    } else if (std::strcmp(name, "w:next") == 0) {
+      style.next(attr_string(el, "w:val"));
+    } else if (std::strcmp(name, "w:link") == 0) {
+      style.link(attr_string(el, "w:val"));
+    } else if (std::strcmp(name, "w:qFormat") == 0) {
+      q_format = toggle_value(el);
+    } else if (std::strcmp(name, "w:uiPriority") == 0) {
+      const char* val = attr(el, "w:val");
+      if (val != nullptr) {
+        style.ui_priority(static_cast<std::size_t>(std::atoi(val)));
+      }
+    } else if (std::strcmp(name, "w:semiHidden") == 0) {
+      if (toggle_value(el)) style.semi_hidden();
+    } else if (std::strcmp(name, "w:unhideWhenUsed") == 0) {
+      if (toggle_value(el)) style.unhide_when_used();
+    } else if (std::strcmp(name, "w:rPr") == 0) {
+      parse_run_property(el, run_property);
+    } else if (std::strcmp(name, "w:pPr") == 0) {
+      parse_paragraph_property(el, paragraph_property);
+    }
+    // `w:tcPr` / `w:tblPr` (table styles) and the `w:aliases` /
+    // `w:autoRedefine` flags are outside the C++ `Style` contract.
+  }
+  style.q_format(q_format);
+  style.run_property(run_property);
+  style.paragraph_property(paragraph_property);
+  return style;
+}
+
+Styles parse_styles_xml(const std::string& xml) {
+  pugi::xml_document document;
+  load_part(xml, kStylesPart, document);
+  pugi::xml_node root = root_of(document, "w:styles", kStylesPart);
+
+  Styles styles;
+  for (pugi::xml_node el = root.first_child(); el; el = el.next_sibling()) {
+    const char* name = el.name();
+    if (std::strcmp(name, "w:docDefaults") == 0) {
+      DocDefaults defaults;
+      parse_doc_defaults(el, defaults);
+      styles.doc_defaults(defaults);
+    } else if (std::strcmp(name, "w:style") == 0) {
+      styles.add_style(parse_style(el));
+    }
+    // `w:latentStyles` and `w:latentStylesException` are ignored.
+  }
+  return styles;
+}
+
+// ---------------------------------------------------------------------------
+// Numbering
+// ---------------------------------------------------------------------------
+
+Level parse_level(pugi::xml_node node) {
+  Level level(static_cast<std::size_t>(attr_int(node, "w:ilvl")));
+  for (pugi::xml_node el = node.first_child(); el; el = el.next_sibling()) {
+    const char* name = el.name();
+    if (std::strcmp(name, "w:start") == 0) {
+      const char* val = attr(el, "w:val");
+      if (val != nullptr) {
+        level.start(static_cast<std::uint32_t>(std::atoi(val)));
+      }
+    } else if (std::strcmp(name, "w:numFmt") == 0) {
+      level.format(attr_string(el, "w:val"));
+    } else if (std::strcmp(name, "w:lvlText") == 0) {
+      level.text(attr_string(el, "w:val"));
+    } else if (std::strcmp(name, "w:lvlJc") == 0) {
+      level.justification(alignment_from(attr(el, "w:val")));
+    } else if (std::strcmp(name, "w:suff") == 0) {
+      level.suffix(level_suffix_from(attr(el, "w:val")));
+    } else if (std::strcmp(name, "w:lvlRestart") == 0) {
+      const char* val = attr(el, "w:val");
+      if (val != nullptr) {
+        level.level_restart(static_cast<std::size_t>(std::atoi(val)));
+      }
+    } else if (std::strcmp(name, "w:pStyle") == 0) {
+      level.paragraph_style(attr_string(el, "w:val"));
+    } else if (std::strcmp(name, "w:pPr") == 0) {
+      ParagraphProperty property;
+      parse_paragraph_property(el, property);
+      level.paragraph_property(property);
+    } else if (std::strcmp(name, "w:rPr") == 0) {
+      RunProperty property;
+      parse_run_property(el, property);
+      level.run_property(property);
+    }
+    // `w:isLgl` has no counterpart in the C++ `Level`.
+  }
+  return level;
+}
+
+LevelOverride parse_level_override(pugi::xml_node node) {
+  LevelOverride level_override(static_cast<std::size_t>(attr_int(node, "w:ilvl")));
+  for (pugi::xml_node el = node.first_child(); el; el = el.next_sibling()) {
+    const char* name = el.name();
+    if (std::strcmp(name, "w:startOverride") == 0) {
+      const char* val = attr(el, "w:val");
+      if (val != nullptr) {
+        level_override.start_override(static_cast<std::uint32_t>(std::atoi(val)));
+      }
+    } else if (std::strcmp(name, "w:lvl") == 0) {
+      level_override.level(parse_level(el));
+    }
+  }
+  return level_override;
+}
+
+AbstractNumbering parse_abstract_numbering(pugi::xml_node node) {
+  AbstractNumbering numbering(static_cast<std::size_t>(attr_int(node, "w:abstractNumId")));
+  for (pugi::xml_node el = node.first_child(); el; el = el.next_sibling()) {
+    const char* name = el.name();
+    if (std::strcmp(name, "w:multiLevelType") == 0) {
+      numbering.multi_level_type(attr_string(el, "w:val"));
+    } else if (std::strcmp(name, "w:lvl") == 0) {
+      numbering.add_level(parse_level(el));
+    }
+    // `w:numStyleLink` / `w:styleLink` (style-linked numbering) are skipped.
+  }
+  return numbering;
+}
+
+Numbering parse_numbering(pugi::xml_node node) {
+  const std::size_t id = static_cast<std::size_t>(attr_int(node, "w:numId"));
+  std::size_t abstract_id = 0;
+  for (pugi::xml_node el = node.first_child(); el; el = el.next_sibling()) {
+    if (std::strcmp(el.name(), "w:abstractNumId") == 0) {
+      abstract_id = static_cast<std::size_t>(attr_int(el, "w:val"));
+    }
+  }
+
+  Numbering numbering(id, abstract_id);
+  for (pugi::xml_node el = node.first_child(); el; el = el.next_sibling()) {
+    if (std::strcmp(el.name(), "w:lvlOverride") == 0) {
+      numbering.add_level_override(parse_level_override(el));
+    }
+  }
+  return numbering;
+}
+
+Numberings parse_numbering_xml(const std::string& xml) {
+  pugi::xml_document document;
+  load_part(xml, kNumberingPart, document);
+  pugi::xml_node root = root_of(document, "w:numbering", kNumberingPart);
+
+  Numberings numberings;
+  for (pugi::xml_node el = root.first_child(); el; el = el.next_sibling()) {
+    const char* name = el.name();
+    if (std::strcmp(name, "w:abstractNum") == 0) {
+      numberings.add_abstract_numbering(parse_abstract_numbering(el));
+    } else if (std::strcmp(name, "w:num") == 0) {
+      numberings.add_numbering(parse_numbering(el));
+    }
+    // `w:numPicBullet` is ignored: this model has no picture bullets.
+  }
+  return numberings;
+}
+
+// ---------------------------------------------------------------------------
+// Comments and footnotes
+// ---------------------------------------------------------------------------
+
+/// Plain text of a paragraph, used to seed the `Comment` body (the model's
+/// `Comment` constructor starts from a text and lets callers append further
+/// paragraphs).
+void collect_paragraph_text(pugi::xml_node node, std::string& out) {
+  for (pugi::xml_node el = node.first_child(); el; el = el.next_sibling()) {
+    const char* name = el.name();
+    if (std::strcmp(name, "w:t") == 0) {
+      out += text_of(el);
+    } else if (std::strcmp(name, "w:tab") == 0) {
+      out += '\t';
+    } else if (std::strncmp(name, "w:", 2) == 0) {
+      // Descend into runs, hyperlinks, smart tags, ... but not into `w:t`,
+      // whose character data was handled above.
+      collect_paragraph_text(el, out);
+    }
+  }
+}
+
+Comments parse_comments_xml(const std::string& xml, const MediaResolver& media) {
+  pugi::xml_document document;
+  load_part(xml, kCommentsPart, document);
+  pugi::xml_node root = root_of(document, "w:comments", kCommentsPart);
+
+  Comments comments;
+  for (pugi::xml_node el = root.first_child(); el; el = el.next_sibling()) {
+    if (std::strcmp(el.name(), "w:comment") != 0) {
+      continue;
+    }
+    const std::size_t id = static_cast<std::size_t>(attr_int(el, "w:id"));
+    std::vector<Paragraph> paragraphs;
+    for (pugi::xml_node child = el.first_child(); child; child = child.next_sibling()) {
+      if (std::strcmp(child.name(), "w:p") == 0) {
+        paragraphs.push_back(parse_paragraph(child, media));
+      }
+    }
+
+    // `Comment::new` already appends one paragraph carrying `content`, so seed
+    // it with the first paragraph's text and append the remaining paragraphs.
+    // Formatting inside the first comment paragraph is flattened to text, which
+    // is the best the `Comment` contract allows.
+    std::string content;
+    if (!paragraphs.empty()) {
+      for (pugi::xml_node child = el.first_child(); child; child = child.next_sibling()) {
+        if (std::strcmp(child.name(), "w:p") == 0) {
+          collect_paragraph_text(child, content);
+          break;
+        }
+      }
+    }
+    Comment comment(id, attr_string(el, "w:author"), attr_string(el, "w:date"), content);
+    for (std::size_t i = 1; i < paragraphs.size(); ++i) {
+      comment.add_paragraph(paragraphs[i]);
+    }
+    comments.add_comment(comment);
+  }
+  return comments;
+}
+
+Footnotes parse_footnotes_xml(const std::string& xml, const MediaResolver& media) {
+  pugi::xml_document document;
+  load_part(xml, kFootnotesPart, document);
+  pugi::xml_node root = root_of(document, "w:footnotes", kFootnotesPart);
+
+  Footnotes footnotes;
+  for (pugi::xml_node el = root.first_child(); el; el = el.next_sibling()) {
+    if (std::strcmp(el.name(), "w:footnote") != 0) {
+      continue;
+    }
+    const char* id_value = attr(el, "w:id");
+    if (id_value == nullptr || id_value[0] == '-') {
+      // Word's separator (`-1`) and continuation-separator (`0`) footnotes are
+      // package machinery, not user content; negative ids do not fit the
+      // model's `std::size_t` anyway.
+      continue;
+    }
+    std::vector<Paragraph> paragraphs;
+    for (pugi::xml_node child = el.first_child(); child; child = child.next_sibling()) {
+      if (std::strcmp(child.name(), "w:p") == 0) {
+        paragraphs.push_back(parse_paragraph(child, media));
+      }
+    }
+    footnotes.add_footnote(
+        Footnote(static_cast<std::size_t>(std::atoi(id_value)), std::move(paragraphs)));
+  }
+  return footnotes;
+}
+
+// ---------------------------------------------------------------------------
+// Header / footer parts
+// ---------------------------------------------------------------------------
+
+/// `"word/header12.xml"` -> index 12; `is_numbered_part` gates the shape.
+struct NumberedPart {
+  unsigned index = 0;
+  std::string name;
+};
+
+bool is_numbered_part(const std::string& name, const std::string& prefix) {
+  const std::size_t suffix = 4;  // ".xml"
+  if (name.size() <= prefix.size() + suffix) {
+    return false;
+  }
+  if (name.compare(0, prefix.size(), prefix) != 0) {
+    return false;
+  }
+  if (name.compare(name.size() - suffix, suffix, ".xml") != 0) {
+    return false;
+  }
+  const std::size_t digits_end = name.size() - suffix;
+  for (std::size_t i = prefix.size(); i < digits_end; ++i) {
+    if (name[i] < '0' || name[i] > '9') {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// `word/header1.xml`, `word/header2.xml`, ... sorted by their number, so the
+/// parts are attached in the same order `XMLDocx::pack_to` writes them.
+std::vector<NumberedPart> numbered_parts(const std::vector<std::string>& names,
+                                         const char* stem) {
+  const std::string prefix = std::string("word/") + stem;
+  std::vector<NumberedPart> parts;
+  for (std::size_t i = 0; i < names.size(); ++i) {
+    if (!is_numbered_part(names[i], prefix)) {
+      continue;
+    }
+    NumberedPart part;
+    part.name = names[i];
+    const std::size_t digits_begin = prefix.size();
+    const std::size_t digits_end = names[i].size() - 4;  // strip ".xml"
+    part.index = static_cast<unsigned>(
+        std::atoi(names[i].substr(digits_begin, digits_end - digits_begin).c_str()));
+    parts.push_back(part);
+  }
+  std::sort(parts.begin(), parts.end(),
+            [](const NumberedPart& a, const NumberedPart& b) { return a.index < b.index; });
+  return parts;
+}
+
+std::string basename(const std::string& path) {
+  const std::size_t slash = path.find_last_of('/');
+  return slash == std::string::npos ? path : path.substr(slash + 1);
+}
+
+/// `word/header1.xml` -> `word/_rels/header1.xml.rels`.
+std::string rels_part_name(const std::string& part) {
+  const std::size_t slash = part.find_last_of('/');
+  const std::string directory =
+      slash == std::string::npos ? std::string() : part.substr(0, slash + 1);
+  return directory + "_rels/" + basename(part) + ".rels";
+}
+
+/// Resolve which `w:type` a header/footer part is referenced as. A part that no
+/// section references (or that has no relationship entry) is treated as the
+/// default one, which is what Word assumes as well.
+HeaderFooterType reference_type(const ParseState& state, bool header,
+                                const std::string& target) {
+  const std::map<std::string, HeaderFooterType>& refs =
+      header ? state.header_reference_types : state.footer_reference_types;
+  for (std::map<std::string, HeaderFooterType>::const_iterator it = refs.begin();
+       it != refs.end(); ++it) {
+    const Relationship* relationship = state.document_rels.find(it->first);
+    if (relationship != nullptr && basename(relationship->target) == target) {
+      return it->second;
+    }
+  }
+  return HeaderFooterType::Default;
+}
+
+/// Read `part` and hand over its contents; the part's own relationship part is
+/// parsed first so hyperlinks inside a header/footer resolve.
+template <class AddParagraph, class AddTable>
+void parse_hf_xml(ZipReader& zip, const std::string& part, const char* root_name,
+                  AddParagraph add_paragraph, AddTable add_table) {
+  const std::string xml = read_part(zip, part);
+  RelationshipMap rels;
+  const std::string rels_part = rels_part_name(part);
+  if (zip.has(rels_part)) {
+    parse_rels_xml(read_part(zip, rels_part), rels_part.c_str(), rels);
+  }
+
+  // Pictures inside a header/footer resolve through that part's own rels.
+  MediaResolver media;
+  media.zip = &zip;
+  media.rels = &rels;
+
+  pugi::xml_document document;
+  load_part(xml, part.c_str(), document);
+  pugi::xml_node root = root_of(document, root_name, part.c_str());
+  for (pugi::xml_node el = root.first_child(); el; el = el.next_sibling()) {
+    if (std::strcmp(el.name(), "w:p") == 0) {
+      add_paragraph(parse_paragraph(el, media));
+    } else if (std::strcmp(el.name(), "w:tbl") == 0) {
+      add_table(parse_table(el, media));
+    }
+    // `w:sdt` and the other block-level wrappers are skipped, like in the body.
+  }
+}
+
+void attach_header_footer_parts(ZipReader& zip, const ParseState& state,
+                                Docx& builder) {
+  const std::vector<std::string> names = zip.names();
+
+  const std::vector<NumberedPart> headers = numbered_parts(names, "header");
+  for (std::size_t i = 0; i < headers.size(); ++i) {
+    Header header;
+    parse_hf_xml(zip, headers[i].name, "w:hdr",
+                 [&header](const Paragraph& p) { header.add_paragraph(p); },
+                 [&header](const Table& t) { header.add_table(t); });
+    switch (reference_type(state, true, basename(headers[i].name))) {
+      case HeaderFooterType::First:
+        builder.first_header(header);
+        break;
+      case HeaderFooterType::Even:
+        builder.even_header(header);
+        break;
+      case HeaderFooterType::Default:
+        builder.header(header);
+        break;
+    }
+  }
+
+  const std::vector<NumberedPart> footers = numbered_parts(names, "footer");
+  for (std::size_t i = 0; i < footers.size(); ++i) {
+    Footer footer;
+    parse_hf_xml(zip, footers[i].name, "w:ftr",
+                 [&footer](const Paragraph& p) { footer.add_paragraph(p); },
+                 [&footer](const Table& t) { footer.add_table(t); });
+    switch (reference_type(state, false, basename(footers[i].name))) {
+      case HeaderFooterType::First:
+        builder.first_footer(footer);
+        break;
+      case HeaderFooterType::Even:
+        builder.even_footer(footer);
+        break;
+      case HeaderFooterType::Default:
+        builder.footer(footer);
+        break;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Package assembly
+// ---------------------------------------------------------------------------
+
+/// Parse every part the package carries. Missing optional parts are not an
+/// error: the rebuilt package simply contains the default part for them.
+Docx parse_package(ZipReader& zip) {
+  if (!zip.has(kDocumentPart)) {
+    throw ReadDocxError(std::string("not a docx package (") + kDocumentPart + " is missing)");
+  }
+
+  // The main part's relationships are needed twice: to resolve body hyperlinks
+  // and to classify header/footer parts.
+  ParseState state;
+  if (zip.has(kDocumentRelsPart)) {
+    parse_rels_xml(read_part(zip, kDocumentRelsPart), kDocumentRelsPart,
+                   state.document_rels);
+  }
+
+  Docx builder = parse_document_xml(zip, state);
+
+  // Comments and footnotes resolve relationships against the main part's rels
+  // in this model, so they share its resolver.
+  MediaResolver media;
+  media.zip = &zip;
+  media.rels = &state.document_rels;
+
+  if (zip.has(kStylesPart)) {
+    builder.styles(parse_styles_xml(read_part(zip, kStylesPart)));
+  }
+  if (zip.has(kNumberingPart)) {
+    builder.numberings(parse_numbering_xml(read_part(zip, kNumberingPart)));
+  }
+  if (zip.has(kCommentsPart)) {
+    builder.comments(parse_comments_xml(read_part(zip, kCommentsPart), media));
+  }
+  if (zip.has(kFootnotesPart)) {
+    builder.footnotes(parse_footnotes_xml(read_part(zip, kFootnotesPart), media));
+  }
+
+  attach_header_footer_parts(zip, state, builder);
+  return builder;
+}
+
 }  // namespace
 
 Docx read_docx(const std::string& path) {
-  ZipReader zip(path);
-  if (!zip.has("word/document.xml")) {
-    throw ReadDocxError("not a docx package (word/document.xml is missing): " + path);
+  try {
+    ZipReader zip(path);
+    return parse_package(zip);
+  } catch (const ReadDocxError&) {
+    throw;
+  } catch (const std::exception& error) {
+    throw ReadDocxError("cannot read docx package " + path + ": " + error.what());
   }
-  return parse_document_xml(zip.read("word/document.xml"));
 }
 
 Docx read_docx(const std::vector<std::uint8_t>& bytes) {
-  ZipReader zip(bytes);
-  if (!zip.has("word/document.xml")) {
-    throw ReadDocxError("not a docx package (word/document.xml is missing)");
+  try {
+    ZipReader zip(bytes);
+    return parse_package(zip);
+  } catch (const ReadDocxError&) {
+    throw;
+  } catch (const std::exception& error) {
+    throw ReadDocxError(std::string("cannot read docx package: ") + error.what());
   }
-  return parse_document_xml(zip.read("word/document.xml"));
 }
 
 Docx read_docx(const void* data, std::size_t size) {

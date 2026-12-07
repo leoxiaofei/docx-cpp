@@ -46,10 +46,15 @@ void write_header_footer_root(xml::EventWriter& w, const char* element) {
 
 }  // namespace
 
+const Paragraph& DocumentChild::paragraph() const {
+  static const Paragraph kEmpty;
+  return paragraph_ ? *paragraph_ : kEmpty;
+}
+
 void DocumentChild::build_to(xml::EventWriter& w) const {
   switch (kind_) {
     case Kind::Paragraph:
-      paragraph_.build_to(w);
+      paragraph().build_to(w);
       break;
     case Kind::Table:
       if (table_) {

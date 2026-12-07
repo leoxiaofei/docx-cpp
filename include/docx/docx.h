@@ -10,7 +10,9 @@
 #include <utility>
 #include <vector>
 
+#include "docx/comments.h"
 #include "docx/document.h"
+#include "docx/footnotes.h"
 #include "docx/numbering.h"
 #include "docx/package_parts.h"
 #include "docx/styles.h"
@@ -34,10 +36,21 @@ class XMLDocx {
   std::string app;
   std::string custom;
   std::string document_rels;
+  std::string comments;
+  std::string footnotes;
+
+  /// `word/media/<name>` entries: (file name, raw bytes).
+  std::vector<std::pair<std::string, std::string> > media;
 
   /// Header/footer parts, in part order (header1.xml, header2.xml, …).
   std::vector<std::string> headers;
   std::vector<std::string> footers;
+
+  /// Relationship parts for headers/footers, parallel to the vectors above.
+  /// An empty string means "no rels part for this header/footer", matching
+  /// docx-rs, which only writes the part when it has entries.
+  std::vector<std::string> headers_rels;
+  std::vector<std::string> footers_rels;
 
   /// Write the package to `path`.
   void pack(const std::string& path) const;
@@ -116,6 +129,27 @@ class Docx {
     return *this;
   }
 
+  /// `word/comments.xml`. Comments are anchored in the body with
+  /// `Run::add_comment_range_start` / `add_comment_range_end`.
+  Docx& comments(const Comments& c) {
+    comments_ = c;
+    return *this;
+  }
+  Docx& add_comment(const Comment& c) {
+    comments_.add_comment(c);
+    return *this;
+  }
+
+  /// `word/footnotes.xml`. Anchored with `Run::add_footnote_reference`.
+  Docx& footnotes(const Footnotes& f) {
+    footnotes_ = f;
+    return *this;
+  }
+  Docx& add_footnote(const Footnote& f) {
+    footnotes_.add_footnote(f);
+    return *this;
+  }
+
   // Header / footer parts. Each call appends one part.
   Docx& header(const Header& h);
   Docx& first_header(const Header& h);
@@ -154,6 +188,8 @@ class Docx {
   Styles styles_;
   Numberings numberings_;
   Settings settings_;
+  Comments comments_;
+  Footnotes footnotes_;
   CoreProps core_props_;
   DocPropsCustom custom_props_;
 

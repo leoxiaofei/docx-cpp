@@ -128,6 +128,58 @@ builder.page_size(11906, 16838)          // A4, twips
        .page_margin(docx::PageMargin(1985, 1701, 1701, 1701, 851, 992, 0));
 ```
 
+### Images
+
+```cpp
+docx::Pic pic("rIdImage1", png_bytes);   // the id becomes the a:blip r:embed target
+pic.size(9525, 9525).name("logo");       // size in EMU (9525 = 1 px at 96 dpi)
+
+docx::Paragraph p;
+p.add_run(docx::Run().add_text("see: "));
+p.add_run(docx::Run().add_image(pic));
+builder.add_paragraph(p);
+```
+
+`Docx::build()` walks the model, registers each picture as a
+`word/media/imageN.png` part and emits the matching `document.xml.rels`
+relationship, so the reference never dangles. PNG is the format docx-rs supports;
+the bytes are stored as given.
+
+### Hyperlinks
+
+```cpp
+docx::Hyperlink link("https://example.com");   // HyperlinkType::External by default
+link.add_run(docx::Run().add_text("example"));
+docx::Paragraph p;
+p.add_hyperlink(link);
+```
+
+External links get a `relationships/hyperlink` entry with `TargetMode="External"`
+in the package, and the same applies to links inside a header or footer.
+
+### Comments and footnotes
+
+```cpp
+// anchor a comment around some text
+docx::Paragraph p;
+p.add_run(docx::Run().add_comment_range_start(0));
+p.add_run(docx::Run().add_text("reviewed text"));
+p.add_run(docx::Run().add_comment_range_end(0));
+builder.add_paragraph(p);
+
+docx::Comments comments;
+comments.add_comment(docx::Comment(0, "author", "2026-01-01T00:00:00Z", "a note"));
+builder.comments(comments);
+
+// footnote
+docx::Paragraph fp;
+fp.add_run(docx::Run().add_text("text"));
+fp.add_run(docx::Run().add_footnote_reference(2));
+builder.add_paragraph(fp);
+builder.add_footnote(docx::Footnote(
+    2, std::vector<docx::Paragraph>(1, docx::Paragraph().add_run(docx::Run().add_text("the note")))));
+```
+
 ### Reading
 
 ```cpp
@@ -137,6 +189,18 @@ docx::Docx doc = docx::read_docx("in.docx");
 doc.add_paragraph(docx::Paragraph().add_run(docx::Run().add_text("appended")));
 doc.pack("out.docx");
 ```
+
+The reader reconstructs the same builder type the writer produces, so a document
+can be opened, modified and written back. It parses the package
+(`[Content_Types]`, `_rels`, `word/document.xml`, `styles.xml`, `numbering.xml`,
+`comments.xml`, `footnotes.xml`, every header/footer part and their rels) and
+maps paragraphs, runs and formatting, styles and doc defaults, numbering,
+tables, hyperlinks (resolving `r:id` through the rels), inline images (the bytes
+come back out of `word/media/`), comment ranges and footnote references.
+
+Round-tripping the 71 `.docx` fixtures shipped with docx-rs rebuilds 67 of them
+byte-stably; the three that are rejected carry their main part under
+`word/document2.xml`, which is not a layout this reader accepts.
 
 ## API mapping
 
@@ -194,20 +258,23 @@ pwsh tools/run_benchmarks.ps1
 ```
 
 Measured on an Intel Core Ultra 7 265K (Windows, MSVC `/O2` vs `cargo --release`),
-100 iterations, medians — full methodology in [`bench/RESULTS.md`](bench/RESULTS.md):
+200 iterations, medians of three alternating runs — full methodology in
+[`bench/RESULTS.md`](bench/RESULTS.md):
 
 | benchmark | C++ | Rust | C++ / Rust |
 | --- | ---: | ---: | ---: |
-| construct the model | 0.984 ms | 0.743 ms | 1.32× |
-| `build` (serialize) | 0.203 ms | 0.836 ms | **0.24×** |
-| `pack` (deflate) | 0.414 ms | 0.403 ms | 1.03× |
-| `build` + `pack` | 0.666 ms | 1.319 ms | **0.50×** |
+| construct the model | 0.557 ms | 0.717 ms | **0.78×** |
+| `build` (serialize) | 0.214 ms | 0.432 ms | **0.50×** |
+| `pack` (deflate) | 0.405 ms | 0.351 ms | 1.15× |
+| `build` + `pack` | 0.687 ms | 0.824 ms | **0.83×** |
 
-Serializing is ~4× faster and the end-to-end write path is ~2× faster, because
-the writer appends into a single reserved buffer and never allocates per element.
-Pure model construction is ~1.3× slower: the C++ value types are somewhat wider
-than the Rust enums they mirror, which costs memory traffic on `add_run`. The path
-that matters — construct once, serialize, write — is faster than the original.
+Serializing is ~2× faster and model construction is ~22% faster, because the
+writer appends into a single reserved buffer, `Maybe<T>` only constructs its
+value when set, and document children are reference counted so vector growth
+stays cheap. Compressing is ~15% slower: both sides use a miniz derivative and
+the Rust backend is quicker per byte, a gap that shrank to this after picking
+miniz's deflate level 4 over the `zip` crate's default. The path that matters —
+construct once, serialize, write — is faster than the original.
 
 ## Testing
 
@@ -215,25 +282,57 @@ that matters — construct once, serialize, write — is faster than the origina
 ctest --test-dir build -V
 ```
 
-`tests/` is doctest-based. Each module has its own file (`run_test.cpp`,
+`tests/` is doctest-based, one file per module (`run_test.cpp`,
 `paragraph_test.cpp`, `table_test.cpp`, `styles_test.cpp`, `numbering_test.cpp`,
-`package_parts_test.cpp`, `docx_test.cpp`, `reader_test.cpp`).
+`package_parts_test.cpp`, `drawing_test.cpp`, `docx_test.cpp`,
+`reader_test.cpp`). The suite covers ~230 cases / ~450 assertions; the writer
+tests assert the same literal XML strings as the upstream Rust tests, and the
+reader tests are round trips through the package.
+
+The reader was additionally exercised against the 71 `.docx` fixtures that ship
+with docx-rs: 67 read → rebuild → re-read stably, 3 are rejected because their
+main part is `word/document2.xml`, and 1 differs only in hyperlink relationship
+id renumbering.
 
 ## Known limitations
 
-The port covers the parts of `docx-rs` listed below; everything else raises a
-compile-time gap rather than silently producing wrong XML.
+The port covers the parts of `docx-rs` listed below; everything else is a gap
+you will see rather than silently wrong XML.
 
-Supported: text/runs and run formatting, paragraph layout (alignment, indent,
+**Writing** — text/runs and run formatting, paragraph layout (alignment, indent,
 line spacing, tabs, styles, numbering references), section properties (page
 size/margin/orientation, title page, columns, doc grid), tables (rows, cells,
-widths, borders, margins, merges, shading), styles and doc defaults, numbering
-(abstract numbering, levels, overrides), headers and footers, bookmarks,
-hyperlinks, core/app/custom document properties, and reading a package back.
+widths, borders, margins, merges, shading), style definitions including table
+styles, numbering (abstract numbering, levels, overrides), headers and footers,
+bookmarks, hyperlinks, inline images, comments, footnotes, core/app/custom
+document properties.
 
-Not ported yet: images/drawings, comments and their extensions, footnotes,
-table-of-contents fields, structured data tags (content controls), and custom
-XML items. Table *styles* therefore omit `<w:tblPr>`/`<w:tcPr>`.
+**Reading** — the same set, plus the package relationships needed to reconnect
+hyperlinks and images.
+
+Not ported yet: table-of-contents fields, structured data tags (content
+controls), custom XML items, floating/anchored drawings, text boxes, shapes and
+charts, the `commentsExtended` part, `w:ins`/`w:del` tracked changes, and
+multiple sections (only the final body-level `sectPr` is read). The reader also
+does not read `word/settings.xml` or `docProps/*`, so those parts fall back to
+defaults on a round trip.
+
+On the reading side specifically, tables are reconstructed from `tblPr` /
+`trPr` / `tcPr` (style, width, alignment, layout, borders, margins, indent,
+position, `gridSpan`, `vMerge`, `vAlign`, `textDirection`, shading, row height,
+`cantSplit`, `tblHeader`) with their paragraphs parsed like body content. What is
+still dropped or canonicalised: **nested tables** (a `TableCell` holds paragraphs
+only), tables wrapped in `w:sdt`/`w:ins`/`w:customXml`, tables inside
+`comments.xml`/`footnotes.xml`, and properties whose model has no field
+(`tblLook`, `gridBefore`/`gridAfter`, `noWrap`, `tcFitText`, and similar). Child
+and attribute order is re-emitted canonically, and a false toggle such as
+`<w:cantSplit w:val="0"/>` is dropped rather than preserved. Tables written by
+this library round-trip byte-identically.
+
+Two model differences worth knowing, both a consequence of the frozen header
+shapes rather than of the XML: `Pic::name()`/`description()` are carried but not
+serialized (docx-rs hardcodes `pic:cNvPr id="0" name=""`), and `Pic::rotation()`
+takes the already-multiplied value in 1/60000 degree rather than whole degrees.
 
 ## License
 

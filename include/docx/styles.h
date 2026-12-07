@@ -29,6 +29,7 @@
 #include "docx/optional.h"
 #include "docx/paragraph.h"
 #include "docx/run.h"
+#include "docx/table.h"
 #include "docx/types.h"
 #include "docx/xml_writer.h"
 
@@ -149,6 +150,18 @@ class Style {
     return *this;
   }
 
+  /// `<w:tcPr>` inside a table style. Only emitted for `StyleType::Table`,
+  /// and always emitted (as `<w:tcPr />`) for that type, like docx-rs.
+  Style& table_cell_property(const TableCellProperty& p) {
+    table_cell_property_ = p;
+    return *this;
+  }
+  /// `<w:tblPr>` inside a table style, written after `<w:tcPr>`.
+  Style& table_property(const TableProperty& p) {
+    table_property_ = p;
+    return *this;
+  }
+
   const std::string& style_id() const { return style_id_; }
 
   void build_to(xml::EventWriter& w) const;
@@ -160,6 +173,8 @@ class Style {
   std::string name_;
   RunProperty run_property_;
   ParagraphProperty paragraph_property_;
+  Maybe<TableCellProperty> table_cell_property_;
+  Maybe<TableProperty> table_property_;
   Maybe<std::string> based_on_;
   Maybe<std::string> next_;
   Maybe<std::string> link_;

@@ -3,6 +3,7 @@ build/
 build-*/
 out/
 out-*/
+build_tmp/
 *.obj
 *.o
 *.lib

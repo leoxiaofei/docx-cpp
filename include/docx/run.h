@@ -4,12 +4,15 @@
 // br,tab,run_style,underline,highlight,color,sz,...}.rs`.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "docx/build_xml.h"
+#include "docx/drawing.h"
 #include "docx/escape.h"
 #include "docx/optional.h"
 #include "docx/types.h"
@@ -218,11 +221,25 @@ class RunProperty {
 
 /// One inline child of a run.
 ///
-/// docx-rs uses an enum here; a tagged struct keeps the value inline (no heap
-/// allocation per text node) which matters for the write benchmark.
+/// docx-rs uses an enum here; a tagged struct keeps the common cases (text,
+/// breaks, tabs) inline so the write path allocates nothing for them. The rarer
+/// children — drawings, comment anchors, footnote references — are reference
+/// counted, which keeps this type small.
 class RunChild {
  public:
-  enum class Kind { Text, Break, Tab, CarriageReturn, NoBreakHyphen, SoftHyphen, InstrText };
+  enum class Kind {
+    Text,
+    Break,
+    Tab,
+    CarriageReturn,
+    NoBreakHyphen,
+    SoftHyphen,
+    InstrText,
+    Drawing,
+    CommentStart,
+    CommentEnd,
+    FootnoteReference,
+  };
 
   static RunChild make_text(Text t) {
     RunChild c(Kind::Text);
@@ -247,9 +264,27 @@ class RunChild {
     c.instr_ = escape(instruction);
     return c;
   }
+  static RunChild make_drawing(const Drawing& d);
+  static RunChild make_comment_start(std::size_t id) {
+    RunChild c(Kind::CommentStart);
+    c.mark_id_ = id;
+    return c;
+  }
+  static RunChild make_comment_end(std::size_t id) {
+    RunChild c(Kind::CommentEnd);
+    c.mark_id_ = id;
+    return c;
+  }
+  static RunChild make_footnote_reference(std::size_t id) {
+    RunChild c(Kind::FootnoteReference);
+    c.mark_id_ = id;
+    return c;
+  }
 
   Kind kind() const { return kind_; }
   const Text& text() const { return text_; }
+  /// Valid when `kind() == Kind::Drawing`.
+  const Drawing* drawing() const { return drawing_.get(); }
 
   void build_to(xml::EventWriter& w) const;
 
@@ -261,6 +296,8 @@ class RunChild {
   Tab tab_;
   BreakType break_type_ = BreakType::TextWrapping;
   std::string instr_;
+  std::shared_ptr<const Drawing> drawing_;
+  std::size_t mark_id_ = 0;
 };
 
 /// docx-rs strips newlines in `Run::add_text` before escaping the text
@@ -326,6 +363,26 @@ class Run {
     children_.push_back(RunChild::make_instr_text(instruction));
     return *this;
   }
+  /// `<w:drawing>` with an inline picture, like docx-rs `Run::add_image`.
+  Run& add_image(const Pic& pic) {
+    children_.push_back(RunChild::make_drawing(Drawing(pic)));
+    return *this;
+  }
+  Run& add_drawing(const Drawing& drawing) {
+    children_.push_back(RunChild::make_drawing(drawing));
+    return *this;
+  }
+  Run& add_comment_range_start(std::size_t id) {
+    children_.push_back(RunChild::make_comment_start(id));
+    return *this;
+  }
+  Run& add_comment_range_end(std::size_t id) {
+    children_.push_back(RunChild::make_comment_end(id));
+    return *this;
+  }
+  /// Anchors a footnote: docx-rs also applies the `FootnoteReference` run style.
+  Run& add_footnote_reference(std::size_t id);
+  const std::vector<RunChild>& children() const { return children_; }
 
   // Formatting shortcuts, mirroring the corresponding `Run` methods.
   Run& bold() {
@@ -379,7 +436,6 @@ class Run {
   }
 
   const RunProperty& run_property() const { return run_property_; }
-  const std::vector<RunChild>& children() const { return children_; }
 
   void build_to(xml::EventWriter& w) const;
 

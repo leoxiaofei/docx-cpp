@@ -61,9 +61,21 @@ void Style::build_to(xml::EventWriter& w) const {
   w.start("w:name").attr("w:val", name_).end();
   run_property_.build_to(w);
   paragraph_property_.build_to(w);
-  // docx-rs inserts `<w:tcPr />` and `<w:tblPr>` here for StyleType::Table.
-  // Table styles are out of scope for this port: the C++ Style contract has
-  // no table_property/table_cell_property members.
+  // Table styles carry cell and table properties, in this order. docx-rs writes
+  // both for StyleType::Table even when they hold nothing, so the empty case is
+  // an empty element rather than absent.
+  if (style_type_ == StyleType::Table) {
+    if (table_cell_property_.has()) {
+      table_cell_property_->build_to(w);
+    } else {
+      w.start("w:tcPr").end();
+    }
+    if (table_property_.has()) {
+      table_property_->build_to(w);
+    } else {
+      w.start("w:tblPr").end();
+    }
+  }
   if (next_.has()) {
     w.start("w:next").attr("w:val", next_.get()).end();
   }

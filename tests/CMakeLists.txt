@@ -6,6 +6,7 @@ set(DOCX_TEST_SOURCES
   styles_test.cpp
   numbering_test.cpp
   package_parts_test.cpp
+  drawing_test.cpp
   docx_test.cpp
   reader_test.cpp)
 

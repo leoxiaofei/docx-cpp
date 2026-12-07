@@ -16,7 +16,9 @@
 #include <string>
 #include <utility>
 
+#include "docx/comments.h"
 #include "docx/escape.h"
+#include "docx/footnotes.h"
 
 namespace docx {
 namespace {
@@ -407,6 +409,20 @@ void RunChild::build_to(xml::EventWriter& w) const {
       w.text(instr_);
       w.end();
       break;
+    case Kind::Drawing:
+      if (drawing_) {
+        drawing_->build_to(w);
+      }
+      break;
+    case Kind::CommentStart:
+      CommentRangeStart(mark_id_).build_to(w);
+      break;
+    case Kind::CommentEnd:
+      CommentRangeEnd(mark_id_).build_to(w);
+      break;
+    case Kind::FootnoteReference:
+      FootnoteReference(mark_id_).build_to(w);
+      break;
   }
 }
 
@@ -436,6 +452,19 @@ void BookmarkEnd::build_to(xml::EventWriter& w) const {
   w.start("w:bookmarkEnd");
   w.attr_uint("w:id", static_cast<unsigned long long>(id_));
   w.end();
+}
+
+RunChild RunChild::make_drawing(const Drawing& d) {
+  RunChild c(Kind::Drawing);
+  c.drawing_ = std::make_shared<const Drawing>(d);
+  return c;
+}
+
+Run& Run::add_footnote_reference(std::size_t id) {
+  // docx-rs applies the FootnoteReference character style to the anchoring run.
+  run_property_.style("FootnoteReference");
+  children_.push_back(RunChild::make_footnote_reference(id));
+  return *this;
 }
 
 }  // namespace docx

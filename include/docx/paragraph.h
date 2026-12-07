@@ -268,6 +268,12 @@ class Hyperlink {
   const std::string& link() const { return link_; }
   /// Relationship id; empty for `HyperlinkType::Anchor`.
   const std::string& rid() const { return rid_; }
+  /// Overrides the generated `rIdHyperlinkN`. Needed to round-trip a document
+  /// whose relationship ids must be preserved verbatim.
+  Hyperlink& rid(const std::string& id) {
+    rid_ = id;
+    return *this;
+  }
   const std::vector<ParagraphChild>& children() const { return children_; }
 
   void build_to(xml::EventWriter& w) const;

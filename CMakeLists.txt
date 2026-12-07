@@ -112,6 +112,9 @@ set(DOCX_SOURCES
   src/doc_props.cpp
   src/document.cpp
   src/docx.cpp
+  src/comments.cpp
+  src/footnotes.cpp
+  src/drawing.cpp
   src/reader.cpp
 )
 

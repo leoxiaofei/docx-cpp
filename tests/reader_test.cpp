@@ -1,9 +1,19 @@
 // Reader tests: parse a package that this library produced and check that the
 // model survives the round trip.
-
+//
+// The assertions are made on the *rebuilt* XML (`read.build().styles`,
+// `.document`, `.numberings`, ...) rather than on internal model fields: that
+// is what the rest of the suite checks, and it is what actually matters - a
+// document read modifed and written again must still say the same thing.
+//
+// The package-manipulation helpers (`without_part`, `with_part`,
+// `write_package`) rebuild a generated package with one part removed or
+// replaced, which is how the degradation paths are exercised without having to
+// check binary fixtures into the repository.
 #include <doctest/doctest.h>
 
 #include <cstdint>
+#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -16,7 +26,71 @@ std::vector<std::uint8_t> to_bytes(const std::string& s) {
   return std::vector<std::uint8_t>(s.begin(), s.end());
 }
 
+bool contains(const std::string& haystack, const std::string& needle) {
+  return haystack.find(needle) != std::string::npos;
+}
+
+std::size_t count_of(const std::string& haystack, const std::string& needle) {
+  std::size_t count = 0;
+  std::size_t pos = haystack.find(needle);
+  while (pos != std::string::npos) {
+    ++count;
+    pos = haystack.find(needle, pos + needle.size());
+  }
+  return count;
+}
+
+/// First attribute value that follows `prefix` (e.g. `r:id="`), or "".
+std::string value_of(const std::string& xml, const std::string& prefix) {
+  const std::size_t at = xml.find(prefix);
+  if (at == std::string::npos) {
+    return std::string();
+  }
+  const std::size_t begin = at + prefix.size();
+  const std::size_t end = xml.find('"', begin);
+  return end == std::string::npos ? std::string() : xml.substr(begin, end - begin);
+}
+
+/// Copy a package, dropping `drop` (when non-empty) and replacing the part
+/// `replace_name` by `replace_content` (when non-empty).
+std::string write_package(const docx::ZipReader& reader, const std::string& drop,
+                          const std::string& replace_name,
+                          const std::string& replace_content) {
+  docx::ZipWriter writer = docx::ZipWriter::create_memory();
+  const std::vector<std::string> names = reader.names();
+  for (std::size_t i = 0; i < names.size(); ++i) {
+    const std::string& name = names[i];
+    if (!drop.empty() && name == drop) {
+      continue;
+    }
+    if (!name.empty() && name[name.size() - 1] == '/') {
+      writer.add_dir(name.substr(0, name.size() - 1));
+    } else if (!replace_name.empty() && name == replace_name) {
+      writer.add_file(name, replace_content);
+    } else {
+      writer.add_file(name, reader.read(name));
+    }
+  }
+  writer.finish();
+  return writer.take_buffer();
+}
+
+std::string without_part(const std::string& bytes, const std::string& part) {
+  const docx::ZipReader reader(to_bytes(bytes));
+  return write_package(reader, part, std::string(), std::string());
+}
+
+std::string with_part(const std::string& bytes, const std::string& part,
+                      const std::string& content) {
+  const docx::ZipReader reader(to_bytes(bytes));
+  return write_package(reader, std::string(), part, content);
+}
+
 }  // namespace
+
+// ---------------------------------------------------------------------------
+// Body
+// ---------------------------------------------------------------------------
 
 TEST_CASE("reader: round trip keeps paragraphs and text") {
   docx::Docx builder;
@@ -77,6 +151,452 @@ TEST_CASE("reader: section geometry is preserved") {
   CHECK(xml.find("w:left=\"800\"") != std::string::npos);
 }
 
+TEST_CASE("reader: paragraph numbering and indentation are preserved") {
+  docx::Paragraph paragraph;
+  paragraph.add_run(docx::Run().add_text("item"));
+  paragraph.numbering(docx::NumberingProperty(2, 1));
+  paragraph.indent(docx::Indent(720, docx::SpecialIndentType::hanging(360)));
+
+  docx::Docx builder;
+  builder.add_paragraph(paragraph);
+
+  docx::Docx round = docx::read_docx(to_bytes(builder.pack_to_string()));
+  const std::string xml = round.build().document;
+
+  CHECK(contains(xml, "<w:numPr><w:numId w:val=\"1\" /><w:ilvl w:val=\"2\" /></w:numPr>"));
+  CHECK(contains(xml, "<w:ind w:left=\"720\" w:right=\"0\" w:hanging=\"360\" />"));
+}
+
+TEST_CASE("reader: an unknown element is skipped") {
+  docx::Docx builder;
+  builder.add_paragraph(docx::Paragraph().add_run(docx::Run().add_text("kept")));
+
+  const std::string bytes = builder.pack_to_string();
+  docx::ZipReader reader(to_bytes(bytes));
+  std::string document = reader.read("word/document.xml");
+  const std::string body = "<w:body>";
+  const std::size_t at = document.find(body);
+  REQUIRE(at != std::string::npos);
+  document.insert(at + body.size(), "<w:unknownElement w:unknownAttribute=\"1\" />");
+  const std::string patched =
+      write_package(reader, std::string(), "word/document.xml", document);
+
+  docx::Docx round;
+  REQUIRE_NOTHROW(round = docx::read_docx(to_bytes(patched)));
+  CHECK(contains(round.build().document, ">kept<"));
+}
+
+TEST_CASE("reader: a negative tab stop cannot wrap into a huge position") {
+  docx::Docx builder;
+  builder.add_paragraph(docx::Paragraph().add_run(docx::Run().add_text("kept")));
+
+  docx::ZipReader reader(to_bytes(builder.pack_to_string()));
+  std::string document = reader.read("word/document.xml");
+  const std::string body = "<w:body>";
+  const std::size_t at = document.find(body);
+  REQUIRE(at != std::string::npos);
+  // Word writes negative tab stops for some hanging indents; `Tab::pos` is
+  // unsigned, so the stop has to be dropped rather than wrapped.
+  document.insert(at + body.size(),
+                  "<w:p><w:pPr><w:tabs><w:tab w:val=\"left\" w:pos=\"-2000\" />"
+                  "<w:tab w:val=\"left\" w:pos=\"2127\" /></w:tabs></w:pPr>"
+                  "<w:r><w:t>tabbed</w:t></w:r></w:p>");
+  const std::string patched =
+      write_package(reader, std::string(), "word/document.xml", document);
+
+  docx::Docx round;
+  REQUIRE_NOTHROW(round = docx::read_docx(to_bytes(patched)));
+  const std::string rebuilt = round.build().document;
+
+  CHECK(contains(rebuilt, ">tabbed<"));
+  CHECK(contains(rebuilt, "<w:tab w:val=\"left\" w:pos=\"2127\" />"));
+  CHECK(!contains(rebuilt, "1844674407370955"));
+}
+
+// ---------------------------------------------------------------------------
+// Styles
+// ---------------------------------------------------------------------------
+
+TEST_CASE("reader: styles round trip") {
+  docx::Style heading(std::string("Heading1"), docx::StyleType::Paragraph);
+  heading.name("Heading 1")
+      .based_on("Normal")
+      .next("Normal")
+      .run_property(docx::RunProperty().bold())
+      .paragraph_property(docx::ParagraphProperty().alignment(docx::AlignmentType::Center));
+  docx::Style emphasis(std::string("Emphasis"), docx::StyleType::Character);
+  emphasis.name("Emphasis").q_format(false);
+
+  docx::Docx builder;
+  builder.add_paragraph(docx::Paragraph().add_run(docx::Run().add_text("styled")));
+  builder.add_style(heading).add_style(emphasis);
+
+  docx::Docx round = docx::read_docx(to_bytes(builder.pack_to_string()));
+  const docx::XMLDocx xml = round.build();
+
+  // styleIds and names survive ...
+  CHECK(contains(xml.styles, "w:styleId=\"Heading1\""));
+  CHECK(contains(xml.styles, "<w:name w:val=\"Heading 1\" />"));
+  CHECK(contains(xml.styles, "w:styleId=\"Emphasis\""));
+  CHECK(contains(xml.styles, "<w:name w:val=\"Emphasis\" />"));
+
+  // ... the run/paragraph properties inside the style do too, in writer order,
+  // and `q_format(false)` is not resurrected as `<w:qFormat />`.
+  CHECK(contains(xml.styles,
+                 "<w:style w:type=\"paragraph\" w:styleId=\"Heading1\">"
+                 "<w:name w:val=\"Heading 1\" /><w:rPr><w:b /><w:bCs /></w:rPr>"
+                 "<w:pPr><w:rPr /><w:jc w:val=\"center\" /></w:pPr>"
+                 "<w:next w:val=\"Normal\" /><w:qFormat />"
+                 "<w:basedOn w:val=\"Normal\" /></w:style>"));
+  CHECK(contains(xml.styles,
+                 "<w:style w:type=\"character\" w:styleId=\"Emphasis\">"
+                 "<w:name w:val=\"Emphasis\" /><w:rPr /><w:pPr><w:rPr /></w:pPr>"
+                 "</w:style>"));
+
+  // The auto-injected `Normal` style is read back as a user style, so the
+  // rebuilt part has exactly the three styles that were in it.
+  CHECK(count_of(xml.styles, "<w:style ") == 3);
+}
+
+TEST_CASE("reader: style docDefaults round trip") {
+  docx::Styles styles;
+  styles.doc_defaults(docx::DocDefaults().run_property_default(
+      docx::RunPropertyDefault().run_property(docx::RunProperty().bold())));
+  styles.add_style(docx::Style(std::string("Quote"), docx::StyleType::Paragraph).name("Quote"));
+
+  docx::Docx builder;
+  builder.add_paragraph(docx::Paragraph().add_run(docx::Run().add_text("x")));
+  builder.styles(styles);
+
+  docx::Docx round = docx::read_docx(to_bytes(builder.pack_to_string()));
+  const docx::XMLDocx xml = round.build();
+
+  CHECK(contains(xml.styles,
+                 "<w:docDefaults><w:rPrDefault><w:rPr><w:b /><w:bCs /></w:rPr>"
+                 "</w:rPrDefault>"));
+  CHECK(contains(xml.styles, "w:styleId=\"Quote\""));
+}
+
+TEST_CASE("reader: a package without word/styles.xml still reads") {
+  docx::Docx builder;
+  builder.add_paragraph(docx::Paragraph().add_run(docx::Run().add_text("kept")));
+
+  const std::string patched = without_part(builder.pack_to_string(), "word/styles.xml");
+
+  docx::Docx round;
+  REQUIRE_NOTHROW(round = docx::read_docx(to_bytes(patched)));
+
+  const docx::XMLDocx xml = round.build();
+  CHECK(contains(xml.document, ">kept<"));
+  // The missing part is rebuilt with its default content, so the package the
+  // reader hands back is still complete.
+  CHECK(contains(xml.styles, "<w:styles"));
+}
+
+// ---------------------------------------------------------------------------
+// Numbering
+// ---------------------------------------------------------------------------
+
+TEST_CASE("reader: numbering round trip") {
+  docx::AbstractNumbering abstract(7);
+  docx::Level level(0);
+  level.start(1)
+      .format("decimal")
+      .text("%1.")
+      .justification(docx::AlignmentType::Left)
+      .indent(720);
+  abstract.add_level(level);
+
+  docx::Docx builder;
+  builder.add_paragraph(docx::Paragraph().add_run(docx::Run().add_text("item")));
+  builder.add_abstract_numbering(abstract);
+  builder.add_numbering(docx::Numbering(3, 7));
+
+  docx::Docx round = docx::read_docx(to_bytes(builder.pack_to_string()));
+  const docx::XMLDocx xml = round.build();
+
+  CHECK(contains(xml.numberings, "<w:abstractNum w:abstractNumId=\"7\">"));
+  CHECK(contains(xml.numberings, "<w:numFmt w:val=\"decimal\" />"));
+  CHECK(contains(xml.numberings, "<w:lvlText w:val=\"%1.\" />"));
+  CHECK(contains(xml.numberings, "<w:ind w:left=\"720\" w:right=\"0\" />"));
+  CHECK(contains(xml.numberings, "<w:num w:numId=\"3\"><w:abstractNumId w:val=\"7\" />"));
+
+  // The two abstract definitions and the two instances that were written are
+  // read back exactly once - no duplicates and no re-injected defaults.
+  CHECK(count_of(xml.numberings, "<w:abstractNum ") == 2);
+  CHECK(count_of(xml.numberings, "<w:num ") == 2);
+}
+
+// ---------------------------------------------------------------------------
+// Hyperlinks
+// ---------------------------------------------------------------------------
+
+TEST_CASE("reader: an external hyperlink round trip") {
+  docx::reset_hyperlink_id();
+  docx::Hyperlink link("https://example.com/a?b=1&c=2");
+  link.add_run(docx::Run().add_text("example"));
+
+  docx::Paragraph paragraph;
+  paragraph.add_run(docx::Run().add_text("prefix"));
+  paragraph.add_hyperlink(link);
+
+  docx::Docx builder;
+  builder.add_paragraph(paragraph);
+
+  docx::Docx round = docx::read_docx(to_bytes(builder.pack_to_string()));
+  const docx::XMLDocx xml = round.build();
+
+  CHECK(contains(xml.document, "<w:hyperlink r:id=\""));
+  CHECK(contains(xml.document, ">example<"));
+
+  // The relationship id in the body and the one in word/_rels/document.xml.rels
+  // have to agree, or Word reports a dangling r:id.
+  const std::string rid = value_of(xml.document, "r:id=\"");
+  REQUIRE(!rid.empty());
+  CHECK(contains(xml.document_rels, "Id=\"" + rid + "\""));
+  CHECK(contains(xml.document_rels, "Target=\"https://example.com/a?b=1&amp;c=2\""));
+  CHECK(contains(xml.document_rels, "TargetMode=\"External\""));
+  CHECK(contains(xml.document_rels, "relationships/hyperlink"));
+}
+
+TEST_CASE("reader: an anchor hyperlink round trip") {
+  docx::reset_hyperlink_id();
+  docx::Hyperlink link("ToC1", docx::HyperlinkType::Anchor);
+  link.add_run(docx::Run().add_text("jump"));
+
+  docx::Paragraph paragraph;
+  paragraph.add_hyperlink(link);
+
+  docx::Docx builder;
+  builder.add_paragraph(paragraph);
+
+  docx::Docx round = docx::read_docx(to_bytes(builder.pack_to_string()));
+  const docx::XMLDocx xml = round.build();
+
+  CHECK(contains(xml.document, "<w:hyperlink w:anchor=\"ToC1\" w:history=\"1\">"));
+  CHECK(contains(xml.document, ">jump<"));
+  // An anchor addresses a bookmark; it must not grow a relationship entry.
+  CHECK(!contains(xml.document_rels, "Target=\"ToC1\""));
+}
+
+// ---------------------------------------------------------------------------
+// Headers and footers
+// ---------------------------------------------------------------------------
+
+TEST_CASE("reader: a header round trip") {
+  docx::Docx builder;
+  builder.add_paragraph(docx::Paragraph().add_run(docx::Run().add_text("body")));
+
+  docx::Header header;
+  header.add_paragraph(docx::Paragraph().add_run(docx::Run().add_text("header text")));
+  builder.header(header);
+
+  docx::Docx round = docx::read_docx(to_bytes(builder.pack_to_string()));
+  const docx::XMLDocx xml = round.build();
+
+  REQUIRE(xml.headers.size() == 1);
+  CHECK(contains(xml.headers[0], ">header text<"));
+  CHECK(contains(xml.document, "w:headerReference w:type=\"default\""));
+  CHECK(contains(xml.document, ">body<"));
+}
+
+TEST_CASE("reader: a footer round trip") {
+  docx::Docx builder;
+  builder.add_paragraph(docx::Paragraph().add_run(docx::Run().add_text("body")));
+
+  docx::Footer footer;
+  footer.add_paragraph(docx::Paragraph().add_run(docx::Run().add_text("footer text")));
+  builder.footer(footer);
+
+  docx::Docx round = docx::read_docx(to_bytes(builder.pack_to_string()));
+  const docx::XMLDocx xml = round.build();
+
+  REQUIRE(xml.footers.size() == 1);
+  CHECK(contains(xml.footers[0], ">footer text<"));
+  CHECK(contains(xml.document, "w:footerReference w:type=\"default\""));
+}
+
+TEST_CASE("reader: first/even header and footer references keep their type") {
+  docx::Docx builder;
+  builder.add_paragraph(docx::Paragraph().add_run(docx::Run().add_text("body")));
+
+  docx::Header first;
+  first.add_paragraph(docx::Paragraph().add_run(docx::Run().add_text("first header")));
+  builder.first_header(first);
+  docx::Header even;
+  even.add_paragraph(docx::Paragraph().add_run(docx::Run().add_text("even header")));
+  builder.even_header(even);
+  docx::Footer footer;
+  footer.add_paragraph(docx::Paragraph().add_run(docx::Run().add_text("even footer")));
+  builder.even_footer(footer);
+
+  docx::Docx round = docx::read_docx(to_bytes(builder.pack_to_string()));
+  const docx::XMLDocx xml = round.build();
+
+  REQUIRE(xml.headers.size() == 2);
+  REQUIRE(xml.footers.size() == 1);
+  CHECK(contains(xml.document, "w:headerReference w:type=\"first\""));
+  CHECK(contains(xml.document, "w:headerReference w:type=\"even\""));
+  CHECK(contains(xml.document, "w:footerReference w:type=\"even\""));
+  CHECK(contains(xml.headers[0], ">first header<"));
+  CHECK(contains(xml.headers[1], ">even header<"));
+}
+
+TEST_CASE("reader: a hyperlink inside a header keeps its relationship part") {
+  docx::reset_hyperlink_id();
+  docx::Hyperlink link("https://example.com/head");
+  link.add_run(docx::Run().add_text("site"));
+
+  docx::Paragraph paragraph;
+  paragraph.add_hyperlink(link);
+
+  docx::Header header;
+  header.add_paragraph(paragraph);
+
+  docx::Docx builder;
+  builder.add_paragraph(docx::Paragraph().add_run(docx::Run().add_text("body")));
+  builder.header(header);
+
+  docx::Docx round = docx::read_docx(to_bytes(builder.pack_to_string()));
+  const docx::XMLDocx xml = round.build();
+
+  REQUIRE(xml.headers.size() == 1);
+  REQUIRE(xml.headers_rels.size() == 1);
+  CHECK(contains(xml.headers[0], "<w:hyperlink r:id=\""));
+  CHECK(contains(xml.headers_rels[0], "Target=\"https://example.com/head\""));
+  CHECK(contains(xml.headers_rels[0], "TargetMode=\"External\""));
+}
+
+// ---------------------------------------------------------------------------
+// Inline pictures
+// ---------------------------------------------------------------------------
+
+TEST_CASE("reader: an inline image round trip") {
+  const std::string png("\x89PNG\r\n\x1a\n", 8);
+  docx::Pic pic("rIdImage1", png);
+  pic.size(914400, 457200);
+
+  docx::Paragraph paragraph;
+  paragraph.add_run(docx::Run().add_image(pic));
+
+  docx::Docx builder;
+  builder.add_paragraph(paragraph);
+
+  docx::Docx round = docx::read_docx(to_bytes(builder.pack_to_string()));
+  const docx::XMLDocx xml = round.build();
+
+  // The media part is re-registered from the rebuilt model ...
+  REQUIRE(xml.media.size() == 1);
+  CHECK(xml.media[0].first == "image1.png");
+  CHECK(xml.media[0].second == png);
+
+  // ... and the drawing still references it with the same relationship id and
+  // the same display geometry.
+  CHECK(contains(xml.document_rels, "Id=\"rIdImage1\""));
+  CHECK(contains(xml.document_rels, "media/image1.png"));
+  CHECK(contains(xml.document, "r:embed=\"rIdImage1\""));
+  CHECK(contains(xml.document, "<wp:extent cx=\"914400\" cy=\"457200\" />"));
+}
+
+TEST_CASE("reader: an image whose media part is missing is skipped") {
+  const std::string png("\x89PNG\r\n\x1a\n", 8);
+  docx::Pic pic("rIdImage1", png);
+  pic.size(914400, 457200);
+
+  docx::Docx builder;
+  builder.add_paragraph(
+      docx::Paragraph().add_run(docx::Run().add_text("before").add_image(pic)));
+
+  const std::string patched =
+      without_part(builder.pack_to_string(), "word/media/image1.png");
+
+  docx::Docx round;
+  REQUIRE_NOTHROW(round = docx::read_docx(to_bytes(patched)));
+  const docx::XMLDocx xml = round.build();
+
+  // The drawing is dropped, the run that carried it is not.
+  CHECK(xml.media.empty());
+  CHECK(!contains(xml.document, "r:embed="));
+  CHECK(contains(xml.document, ">before<"));
+}
+
+TEST_CASE("reader: a header image resolves through the header rels part") {
+  const std::string png("\x89PNG\r\n\x1a\n", 8);
+
+  // Hand-built package: the image lives in the header and its relationship id
+  // can only be resolved through word/_rels/header1.xml.rels.
+  docx::ZipWriter zip = docx::ZipWriter::create_memory();
+  zip.add_file("word/document.xml",
+               R"xml(<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p><w:r><w:t>body</w:t></w:r></w:p><w:sectPr><w:headerReference w:type="default" r:id="rId5" /></w:sectPr></w:body></w:document>)xml");
+  zip.add_file("word/_rels/document.xml.rels",
+               R"xml(<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml" /></Relationships>)xml");
+  zip.add_file("word/header1.xml",
+               R"xml(<?xml version="1.0"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><w:p><w:r><w:drawing><wp:inline><wp:extent cx="9525" cy="19050" /><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:blipFill><a:blip r:embed="rIdImage7" /></pic:blipFill><pic:spPr><a:xfrm><a:ext cx="9525" cy="19050" /></a:xfrm></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p></w:hdr>)xml");
+  zip.add_file("word/_rels/header1.xml.rels",
+               R"xml(<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdImage7" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/logo.png" /></Relationships>)xml");
+  zip.add_file("word/media/logo.png", png);
+  zip.finish();
+
+  docx::Docx round = docx::read_docx(to_bytes(zip.take_buffer()));
+  const docx::XMLDocx xml = round.build();
+
+  REQUIRE(xml.headers.size() == 1);
+  // `Docx::build()` only registers media for the body today, so the header's
+  // `r:embed` is carried through but not re-resolved here; what this checks is
+  // that the reader resolved it against the header rels and kept the picture.
+  CHECK(contains(xml.headers[0], "r:embed=\"rIdImage7\""));
+  CHECK(contains(xml.headers[0], "<wp:extent cx=\"9525\" cy=\"19050\" />"));
+  CHECK(contains(xml.document, ">body<"));
+}
+
+// ---------------------------------------------------------------------------
+// Comments and footnotes
+// ---------------------------------------------------------------------------
+
+TEST_CASE("reader: comments and footnotes round trip") {
+  docx::Docx builder;
+  builder.add_paragraph(docx::Paragraph().add_run(docx::Run().add_text("body")));
+
+  docx::Comment comment(0, "author", "2020-01-01T00:00:00Z", "note text");
+  comment.add_paragraph(docx::Paragraph().add_run(docx::Run().add_text("second para")));
+  builder.add_comment(comment);
+  builder.add_footnote(
+      docx::Footnote(1, {docx::Paragraph().add_run(docx::Run().add_text("footnote body"))}));
+
+  docx::Docx round = docx::read_docx(to_bytes(builder.pack_to_string()));
+  const docx::XMLDocx xml = round.build();
+
+  CHECK(contains(xml.comments,
+                 "<w:comment w:id=\"0\" w:author=\"author\" "
+                 "w:date=\"2020-01-01T00:00:00Z\">"));
+  CHECK(contains(xml.comments, ">note text<"));
+  CHECK(contains(xml.comments, ">second para<"));
+  CHECK(contains(xml.footnotes, "<w:footnote w:id=\"1\">"));
+  CHECK(contains(xml.footnotes, ">footnote body<"));
+}
+
+TEST_CASE("reader: comment range markers survive") {
+  docx::Paragraph paragraph;
+  paragraph.add_run(docx::Run()
+                        .add_text("marked")
+                        .add_comment_range_start(0)
+                        .add_comment_range_end(0));
+
+  docx::Docx builder;
+  builder.add_paragraph(paragraph);
+
+  docx::Docx round = docx::read_docx(to_bytes(builder.pack_to_string()));
+  const std::string xml = round.build().document;
+
+  CHECK(contains(xml, "<w:commentRangeStart w:id=\"0\" />"));
+  CHECK(contains(xml, "<w:commentRangeEnd w:id=\"0\" />"));
+  CHECK(contains(xml, ">marked<"));
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
 TEST_CASE("reader: rejects a package without word/document.xml") {
   docx::ZipWriter zip = docx::ZipWriter::create_memory();
   zip.add_file("hello.txt", "not a docx");
@@ -84,4 +604,54 @@ TEST_CASE("reader: rejects a package without word/document.xml") {
 
   const std::string bytes = zip.take_buffer();
   CHECK_THROWS_AS(docx::read_docx(to_bytes(bytes)), docx::ReadDocxError);
+}
+
+TEST_CASE("reader: a malformed part is reported with its name") {
+  docx::Docx builder;
+  builder.add_paragraph(docx::Paragraph().add_run(docx::Run().add_text("x")));
+
+  const std::string patched =
+      with_part(builder.pack_to_string(), "word/styles.xml", "<w:styles");
+  try {
+    docx::read_docx(to_bytes(patched));
+    FAIL("expected a ReadDocxError for a malformed word/styles.xml");
+  } catch (const docx::ReadDocxError& error) {
+    CHECK(contains(error.what(), "word/styles.xml"));
+  }
+}
+
+TEST_CASE("reader: a document part with the wrong root is reported") {
+  docx::Docx builder;
+  builder.add_paragraph(docx::Paragraph().add_run(docx::Run().add_text("x")));
+
+  const std::string patched = with_part(builder.pack_to_string(), "word/document.xml",
+                                        "<?xml version=\"1.0\"?><w:notADocument />");
+  try {
+    docx::read_docx(to_bytes(patched));
+    FAIL("expected a ReadDocxError for a wrong document root element");
+  } catch (const docx::ReadDocxError& error) {
+    CHECK(contains(error.what(), "word/document.xml"));
+  }
+}
+
+TEST_CASE("reader: a corrupt archive is rejected as a ReadDocxError") {
+  const std::vector<std::uint8_t> garbage(64, 0x7f);
+  CHECK_THROWS_AS(docx::read_docx(garbage), docx::ReadDocxError);
+  CHECK_THROWS_AS(docx::read_docx(static_cast<const void*>(nullptr), 0),
+                  docx::ReadDocxError);
+}
+
+TEST_CASE("reader: the path overload reads what pack wrote") {
+  docx::Docx builder;
+  builder.add_paragraph(docx::Paragraph().add_run(docx::Run().add_text("on disk")));
+
+  const std::string path = "reader_roundtrip_test.docx";
+  builder.pack(path);
+
+  docx::Docx round = docx::read_docx(path);
+  CHECK(contains(round.build().document, ">on disk<"));
+
+  std::remove(path.c_str());
+  CHECK_THROWS_AS(docx::read_docx(std::string("reader_missing_test.docx")),
+                  docx::ReadDocxError);
 }

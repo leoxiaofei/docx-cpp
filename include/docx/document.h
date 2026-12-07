@@ -23,15 +23,17 @@ class Footer;
 
 /// One block-level child of a document body.
 ///
-/// Paragraphs are stored inline (they are the overwhelmingly common case);
-/// tables are reference counted so a `DocumentChild` stays cheap to copy.
+/// Both paragraphs and tables are reference counted: a `Paragraph` is >1 KiB,
+/// and inlining it here would make every `std::vector` reallocation copy that
+/// much per element. The referenced objects are immutable once inserted, so
+/// sharing keeps ordinary value semantics for users of `Document`.
 class DocumentChild {
  public:
   enum class Kind { Paragraph, Table, BookmarkStart, BookmarkEnd };
 
   static DocumentChild of(const Paragraph& p) {
     DocumentChild c(Kind::Paragraph);
-    c.paragraph_ = p;
+    c.paragraph_ = std::make_shared<const Paragraph>(p);
     return c;
   }
   /// Move overload: avoids a full Paragraph copy on the hot construction path.
@@ -59,23 +61,24 @@ class DocumentChild {
   }
 
   Kind kind() const { return kind_; }
-  const Paragraph& paragraph() const { return paragraph_; }
+  const Paragraph& paragraph() const;
 
   /// In-place construction from a paragraph: lets `Document` emplace children
-  /// instead of building a temporary DocumentChild (which is >1 KiB).
-  explicit DocumentChild(Paragraph&& p) : kind_(Kind::Paragraph), paragraph_(std::move(p)) {}
+  /// without an intermediate temporary.
+  explicit DocumentChild(Paragraph&& p)
+      : kind_(Kind::Paragraph),
+        paragraph_(std::make_shared<const Paragraph>(std::move(p))) {}
   explicit DocumentChild(Table&& t)
       : kind_(Kind::Table),
-        paragraph_(),
         table_(std::make_shared<const Table>(std::move(t))) {}
 
   void build_to(xml::EventWriter& w) const;
 
  private:
-  explicit DocumentChild(Kind kind) : kind_(kind), paragraph_() {}
+  explicit DocumentChild(Kind kind) : kind_(kind) {}
 
   Kind kind_;
-  Paragraph paragraph_;
+  std::shared_ptr<const Paragraph> paragraph_;
   std::shared_ptr<const Table> table_;
   std::size_t bookmark_id_ = 0;
   std::string bookmark_name_;
@@ -150,6 +153,11 @@ class HeaderChild {
  private:
   explicit HeaderChild(Kind kind) : kind_(kind), paragraph_() {}
 
+ public:
+  Kind kind() const { return kind_; }
+  const Paragraph& paragraph() const { return paragraph_; }
+
+ private:
   Kind kind_;
   Paragraph paragraph_;
   std::shared_ptr<const Table> table_;
@@ -169,6 +177,8 @@ class Header : public BuildXML {
 
   void build_to(xml::EventWriter& w) const;
 
+  const std::vector<HeaderChild>& children() const { return children_; }
+
  private:
   std::vector<HeaderChild> children_;
 };
@@ -186,6 +196,8 @@ class Footer : public BuildXML {
   }
 
   void build_to(xml::EventWriter& w) const;
+
+  const std::vector<HeaderChild>& children() const { return children_; }
 
  private:
   std::vector<HeaderChild> children_;
