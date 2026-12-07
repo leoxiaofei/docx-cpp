@@ -6,21 +6,33 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Superseded runs on the same ref are pointless.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  build:
-    name: ${{ matrix.os }} / ${{ matrix.cxx }}
+  # ---------------------------------------------------------------------------
+  # Build and run the unit tests on every supported toolchain.
+  # ---------------------------------------------------------------------------
+  build-test:
+    name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - name: linux / gcc
+            os: ubuntu-latest
             cxx: g++
-          - os: ubuntu-latest
+          - name: linux / clang
+            os: ubuntu-latest
             cxx: clang++
-          - os: macos-latest
+          - name: macos / clang
+            os: macos-latest
             cxx: clang++
-          - os: windows-latest
+          - name: windows / msvc
+            os: windows-latest
             cxx: msvc
 
     steps:
@@ -28,18 +40,82 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Configure (unix)
-        if: runner.os != 'Windows'
+      - name: Configure
         env:
           CXX: ${{ matrix.cxx }}
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-
-      - name: Configure (windows)
-        if: runner.os == 'Windows'
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+        run: >
+          cmake -S . -B build
+          -DCMAKE_BUILD_TYPE=Release
 
       - name: Build
         run: cmake --build build --config Release --parallel
 
       - name: Test
         run: ctest --test-dir build --build-config Release --output-on-failure
+
+  # ---------------------------------------------------------------------------
+  # Produce real .docx files and check they are readable packages, which is what
+  # catches a regression that compiles and passes unit tests but writes a broken
+  # archive.
+  # ---------------------------------------------------------------------------
+  examples:
+    name: linux / examples produce valid packages
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Configure and build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel
+
+      - name: Generate documents
+        run: |
+          mkdir -p out
+          ./build/examples/hello out/hello.docx
+          ./build/examples/features out/features.docx
+
+      - name: Validate with python-docx
+        run: |
+          python3 -m pip install --quiet python-docx
+          python3 - <<'PY'
+          import docx, zipfile
+          d = docx.Document("out/features.docx")
+          assert len(d.paragraphs) > 0, "no paragraphs"
+          assert len(d.tables) == 1, "expected one table"
+          with zipfile.ZipFile("out/features.docx") as z:
+              names = z.namelist()
+              assert z.testzip() is None
+              for required in ("[Content_Types].xml", "_rels/.rels", "word/document.xml"):
+                  assert required in names, f"missing {required}"
+          print("features.docx: ok,", len(names), "parts")
+          PY
+
+      - name: Upload the generated documents
+        uses: actions/upload-artifact@v4
+        with:
+          name: example-docx
+          path: out/*.docx
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # The Rust reference must still build, because the benchmark comparison and
+  # the "output parity" claim both depend on it.
+  # ---------------------------------------------------------------------------
+  reference-rust:
+    name: linux / rust reference benchmark builds
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Build the Rust harness
+        working-directory: bench/rust
+        run: cargo build --release
+
+      - name: Smoke-run it
+        working-directory: bench/rust
+        run: ./target/release/docx-rs-bench 3

@@ -1,5 +1,7 @@
 # docx-cpp
 
+[![ci](https://github.com/leoxiaofei/docx-cpp/actions/workflows/ci.yml/badge.svg)](https://github.com/leoxiaofei/docx-cpp/actions/workflows/ci.yml)
+
 A **C++14** re-implementation of the Rust crate [`docx-rs`](https://github.com/bokuweb/docx-rs)
 — *"a .docx file writer"* — with an interface that follows the Rust one closely
 and an output that is meant to be **byte-identical** for the XML parts it emits.
@@ -288,6 +290,8 @@ ctest --test-dir build -V
 `reader_test.cpp`). The suite covers ~230 cases / ~450 assertions; the writer
 tests assert the same literal XML strings as the upstream Rust tests, and the
 reader tests are round trips through the package.
+
+CI runs the build and the suite on Linux (gcc and clang), macOS (clang) and Windows (MSVC), generates the example documents and validates them with python-docx, and builds the Rust reference benchmark — see [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 
 The reader was additionally exercised against the 71 `.docx` fixtures that ship
 with docx-rs: 67 read → rebuild → re-read stably, 3 are rejected because their
