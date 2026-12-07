@@ -2,6 +2,8 @@
 
 #include <cstddef>
 
+#include "docx/escape.h"
+
 namespace docx {
 namespace {
 
@@ -24,7 +26,10 @@ constexpr const char* kDefaultRevision = "1";
 void write_text_element(xml::EventWriter& writer, const char* element,
                         const std::string& value) {
   writer.start(element);
-  writer.text(value);
+  // Property values are user data; the writer emits text verbatim, so escape
+  // here. For ordinary values this is a no-op, which keeps the output
+  // byte-identical to docx-rs.
+  writer.text(escape_owned(value));
   writer.end();
 }
 
@@ -150,10 +155,10 @@ void DocPropsCustom::build_to(xml::EventWriter& writer) const {
     writer.attr("fmtid", kPropertyFmtId);
     // docx-rs starts at 2 because "It is invalid if pid starts from 1".
     writer.attr_uint("pid", i + 2);
-    writer.attr("name", properties_[i].first);
+    writer.attr("name", escape_owned(properties_[i].first));
 
     writer.start("vt:lpwstr");
-    writer.text(properties_[i].second);
+    writer.text(escape_owned(properties_[i].second));
     writer.end();
 
     writer.end();

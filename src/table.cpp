@@ -2,6 +2,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <utility>
+#include <vector>
 
 namespace docx {
 namespace {
@@ -768,11 +771,54 @@ void TableCellProperty::build_to(xml::EventWriter& w) const {
 }
 
 // ---------------------------------------------------------------------------
+// TableCellContent
+// ---------------------------------------------------------------------------
+
+const Table& TableCellContent::table() const { return *table_; }
+
+void TableCellContent::build_to(xml::EventWriter& w) const {
+  if (kind_ == Kind::Paragraph) {
+    paragraph_->build_to(w);
+  } else if (kind_ == Kind::Table) {
+    table_->build_to(w);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // TableCell
 // ---------------------------------------------------------------------------
 
 TableCell& TableCell::add_paragraph(const Paragraph& p) {
   paragraphs_.push_back(p);
+  children_.push_back(Child{TableCellContent::Kind::Paragraph,
+                            paragraphs_.size() - 1});
+  return *this;
+}
+
+TableCell& TableCell::add_paragraph(Paragraph&& p) {
+  paragraphs_.push_back(std::move(p));
+  children_.push_back(Child{TableCellContent::Kind::Paragraph,
+                            paragraphs_.size() - 1});
+  return *this;
+}
+
+TableCell& TableCell::add_table(const Table& t) {
+  if (t.has_numbering()) {
+    has_numbering_ = true;
+  }
+  // Shared, immutable copy: `Table` is incomplete in the header, and sharing
+  // keeps `TableCell` copyable without deep-copying the nested table.
+  tables_.push_back(std::make_shared<const Table>(t));
+  children_.push_back(Child{TableCellContent::Kind::Table, tables_.size() - 1});
+  return *this;
+}
+
+TableCell& TableCell::add_table(Table&& t) {
+  if (t.has_numbering()) {
+    has_numbering_ = true;
+  }
+  tables_.push_back(std::make_shared<const Table>(std::move(t)));
+  children_.push_back(Child{TableCellContent::Kind::Table, tables_.size() - 1});
   return *this;
 }
 
@@ -781,17 +827,55 @@ TableCell& TableCell::set_property(const TableCellProperty& p) {
   return *this;
 }
 
+std::vector<TableCellContent> TableCell::children() const {
+  std::vector<TableCellContent> out;
+  out.reserve(children_.size());
+  for (std::size_t i = 0; i < children_.size(); ++i) {
+    const Child& child = children_[i];
+    if (child.kind == TableCellContent::Kind::Paragraph) {
+      out.push_back(
+          TableCellContent(child.kind, &paragraphs_[child.index], nullptr));
+    } else {
+      out.push_back(
+          TableCellContent(child.kind, nullptr, tables_[child.index].get()));
+    }
+  }
+  return out;
+}
+
 void TableCell::build_to(xml::EventWriter& w) const {
   w.start("w:tc");
   property_.build_to(w);
 
-  if (paragraphs_.empty()) {
+  if (children_.empty()) {
     // docx-rs: a cell must contain at least one block-level element.
     const Paragraph empty;
     empty.build_to(w);
-  } else {
-    for (std::size_t i = 0; i < paragraphs_.size(); ++i) {
-      paragraphs_[i].build_to(w);
+    w.end();
+    return;
+  }
+
+  // docx-rs `table_cell.rs` (0.4.22), inside `apply_each` over the children:
+  //
+  //     TableCellContent::Table(t) => b.add_child(&**t)?
+  //         .apply_if(self.children.len() == 1, |b| b.add_child(&Paragraph::new()))
+  //
+  // The filler paragraph therefore appears only when the table is the cell's
+  // *only* child (`<w:tc><w:tcPr /><w:tbl>…</w:tbl><w:p /></w:tc>`). docx-rs
+  // does NOT add it whenever the last child happens to be a table: a cell
+  // `p, tbl` keeps ending with `</w:tbl>`. Reproduced verbatim here so the
+  // output stays byte-identical to the Rust builder.
+  const bool table_is_sole_child = children_.size() == 1;
+  for (std::size_t i = 0; i < children_.size(); ++i) {
+    const Child& child = children_[i];
+    if (child.kind == TableCellContent::Kind::Paragraph) {
+      paragraphs_[child.index].build_to(w);
+    } else {
+      tables_[child.index]->build_to(w);
+      if (table_is_sole_child) {
+        const Paragraph empty;
+        empty.build_to(w);
+      }
     }
   }
 

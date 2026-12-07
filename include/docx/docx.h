@@ -164,13 +164,24 @@ class Docx {
   Docx& page_orient(PageOrientationType o);
   Docx& title_pg();
 
-  // Document properties.
+  // Document properties. `core_props`/`custom_props` replace the whole part,
+  // which is what the reader needs to preserve metadata it did not author.
   Docx& created_at(const std::string& date);
   Docx& updated_at(const std::string& date);
   Docx& title(const std::string& value);
   Docx& creator(const std::string& value);
   Docx& custom_property(const std::string& name, const std::string& value);
   Docx& doc_id(const std::string& id);
+
+  Docx& core_props(const CoreProps& props) {
+    core_props_ = props;
+    return *this;
+  }
+  const CoreProps& core_props() const { return core_props_; }
+  Docx& custom_props(const DocPropsCustom& props) {
+    custom_props_ = props;
+    return *this;
+  }
 
   /// Serialize every part (no compression yet).
   ///

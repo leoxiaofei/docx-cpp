@@ -19,6 +19,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -414,34 +415,124 @@ class TableCellProperty {
 // `<w:tc>`
 // ---------------------------------------------------------------------------
 
-/// `<w:tc>` — a table cell: `<w:tcPr>` followed by its block content.
+// `Table` is defined at the bottom of this header, after `TableCell`, which
+// stores nested tables behind a `std::shared_ptr<const Table>` (a shared_ptr
+// may name an incomplete type; only copying and destroying it have to work
+// here, and both do).
+class Table;
+
+/// One block-level child of a `<w:tc>`, in document order.
 ///
-/// docx-rs `TableCell` also allows nested tables, structured data tags and a
-/// table of contents inside a cell; the C++ API currently exposes paragraphs
-/// only. Like docx-rs, an empty cell still gets one empty `Paragraph` so the
-/// `<w:tc>` always contains a block-level element.
+/// docx-rs models this as the `TableCellContent` enum (`Paragraph`, `Table`,
+/// `StructuredDataTag`, `TableOfContents`); the C++ port exposes the two kinds a
+/// cell can hold today. This is a lightweight *view* into the owning cell, not
+/// an owning value: it stays valid while that cell is unchanged, and
+/// `paragraph()` / `table()` are only meaningful for the matching `kind()`.
+class TableCellContent {
+ public:
+  enum class Kind { Paragraph, Table };
+
+  Kind kind() const { return kind_; }
+  bool is_paragraph() const { return kind_ == Kind::Paragraph; }
+  bool is_table() const { return kind_ == Kind::Table; }
+
+  /// The paragraph; only meaningful when `is_paragraph()`.
+  const Paragraph& paragraph() const { return *paragraph_; }
+  /// The nested table; only meaningful when `is_table()`.
+  const Table& table() const;
+
+  /// Serialize this child, exactly like the `b.add_child(&**p)` /
+  /// `b.add_child(&**t)` arms of the docx-rs `apply_each` in `table_cell.rs`.
+  void build_to(xml::EventWriter& w) const;
+
+ private:
+  friend class TableCell;
+
+  TableCellContent(Kind kind, const Paragraph* p, const Table* t)
+      : kind_(kind), paragraph_(p), table_(t) {}
+
+  Kind kind_;
+  const Paragraph* paragraph_ = nullptr;
+  const Table* table_ = nullptr;
+};
+
+/// `<w:tc>` — a table cell: `<w:tcPr>` followed by its block children.
+///
+/// docx-rs `TableCell` holds an ordered `Vec<TableCellContent>`, so the children
+/// of a cell interleave freely (`<w:p>`, `<w:tbl>`, `<w:p>`) and are written in
+/// insertion order. The C++ port keeps that order in `children_` (a list of
+/// kind/index pairs) while storing the two kinds in parallel containers:
+///
+///   * `paragraphs_` holds every paragraph, in document order, so `paragraphs()`
+///     keeps returning a stable `const std::vector<Paragraph>&`
+///     (src/reader.cpp and existing tests rely on that signature);
+///   * `tables_` holds the nested tables behind `std::shared_ptr<const Table>`,
+///     the same pattern `DocumentChild` uses for paragraphs in
+///     include/docx/document.h: the pointed-to table is immutable once
+///     inserted, so a copied `TableCell` shares it and never observes later
+///     changes to the source value.
+///
+/// Like docx-rs, a cell with no children still gets one empty `Paragraph` so the
+/// `<w:tc>` always contains a block-level element, and a cell whose *only*
+/// child is a table gets one extra empty paragraph after that table (docx-rs
+/// `table_cell.rs`: `apply_if(self.children.len() == 1, …)`); see `build_to()`
+/// in src/table.cpp for the exact condition.
 class TableCell {
  public:
   TableCell() = default;
 
   TableCell& add_paragraph(const Paragraph& p);
+  /// Move overload: avoids a full `Paragraph` copy on the hot construction
+  /// path, exactly like `Document::add_paragraph(Paragraph&&)`.
+  TableCell& add_paragraph(Paragraph&& p);
+
+  /// Append a nested table (`<w:tbl>`) after the children added so far.
+  ///
+  /// The table is copied (or moved) into shared, immutable storage, so later
+  /// mutations of `t` do not leak into the cell — `TableCell` stays an ordinary
+  /// copyable value type, like `DocumentChild::of(const Table&)`.
+  TableCell& add_table(const Table& t);
+  TableCell& add_table(Table&& t);
 
   TableCell& set_property(const TableCellProperty& p);
   TableCellProperty& property() { return property_; }
   const TableCellProperty& property() const { return property_; }
 
+  /// The paragraphs in document order, with nested tables filtered out. The
+  /// returned reference is to a member, so it stays valid for the lifetime of
+  /// the cell (adding a paragraph changes the *contents*, never the reference).
   const std::vector<Paragraph>& paragraphs() const { return paragraphs_; }
 
-  /// docx-rs `has_numbering`; the flag is inherited from the paragraphs added
-  /// to the cell. The C++ `Paragraph` contract does not expose numbering, so
-  /// the caller has to set it.
+  /// The block children in document order (paragraphs *and* nested tables).
+  /// Cheap: one small vector of views, no paragraph or table is copied.
+  std::vector<TableCellContent> children() const;
+
+  /// Number of block children, paragraphs and nested tables alike.
+  std::size_t child_count() const { return children_.size(); }
+
+  /// docx-rs `has_numbering`. docx-rs sets it while building the cell
+  /// (`add_paragraph` when `p.has_numbering`, `add_table` when
+  /// `t.has_numbering`); the C++ `Paragraph` contract does not expose
+  /// numbering, so for paragraphs the caller has to set the flag here, while a
+  /// nested `Table` that already reports `has_numbering()` flips it on insert,
+  /// matching docx-rs `add_table`.
   bool has_numbering() const { return has_numbering_; }
   void set_has_numbering(bool v) { has_numbering_ = v; }
 
   void build_to(xml::EventWriter& w) const;
 
  private:
+  /// One entry of the ordered child list. `index` addresses `paragraphs_` for
+  /// `Kind::Paragraph` and `tables_` for `Kind::Table`; indices are stable
+  /// across reallocation, unlike iterators or pointers.
+  struct Child {
+    TableCellContent::Kind kind;
+    std::size_t index;
+  };
+
   std::vector<Paragraph> paragraphs_;
+  std::vector<std::shared_ptr<const Table>> tables_;
+  std::vector<Child> children_;
   TableCellProperty property_;
   bool has_numbering_ = false;
 };

@@ -861,10 +861,24 @@ std::vector<Tab> parse_tabs(pugi::xml_node node) {
   return tabs;
 }
 
+/// Header/footer references discovered while parsing the body, plus the
+/// package relationships needed to resolve them.
+struct ParseState {
+  RelationshipMap document_rels;
+  // `r:id` -> `w:type` for `w:headerReference` / `w:footerReference`.
+  std::map<std::string, HeaderFooterType> header_reference_types;
+  std::map<std::string, HeaderFooterType> footer_reference_types;
+};
+
+/// Declared here because `parse_paragraph` (which runs before the definition)
+/// needs it for a `<w:sectPr>` nested in `<w:pPr>`, i.e. a section break.
+void parse_section_property(pugi::xml_node sect, SectionProperty& section,
+                            ParseState* state);
+
 /// Map `<w:pPr>` onto `ParagraphProperty`.
 ///
-/// A `w:sectPr` nested in a paragraph is a section break; the model carries one
-/// section property only, so it is skipped here and handled at the body level.
+/// The `<w:sectPr>` child is a section break and is parsed by `parse_paragraph`
+/// into the paragraph's own section property, so it is skipped here.
 void parse_paragraph_property(pugi::xml_node ppr, ParagraphProperty& property) {
   for (pugi::xml_node el = ppr.first_child(); el; el = el.next_sibling()) {
     const char* name = el.name();
@@ -990,6 +1004,16 @@ Paragraph parse_paragraph(pugi::xml_node pnode, const MediaResolver& media) {
     if (std::strcmp(name, "w:pPr") == 0) {
       ParagraphProperty property;
       parse_paragraph_property(el, property);
+      // A `<w:sectPr>` inside `<w:pPr>` ends a section: the paragraph carries
+      // the property of the section it closes.
+      for (pugi::xml_node child = el.first_child(); child; child = child.next_sibling()) {
+        if (std::strcmp(child.name(), "w:sectPr") == 0) {
+          SectionProperty section;
+          parse_section_property(child, section, nullptr);
+          property.section_property(section);
+          break;
+        }
+      }
       paragraph.property() = property;
     } else if (std::strcmp(name, "w:r") == 0) {
       Run run;
@@ -1366,25 +1390,40 @@ TableCellProperty parse_table_cell_property(pugi::xml_node node) {
   return property;
 }
 
+/// Forward declaration: `parse_table_cell` needs to recurse into a nested
+/// `<w:tbl>`, and tables are parsed below.
+Table parse_table(pugi::xml_node node, const MediaResolver& media);
+
+/// Block children of a `<w:tc>`: paragraphs and nested tables, in document order,
+/// descending into the wrappers Word puts around cell content (content controls
+/// and tracked insertions). Deleted and moved-away content is skipped for the
+/// same reason as in the body.
+void append_cell_children(pugi::xml_node parent, const MediaResolver& media, TableCell& cell) {
+  for (pugi::xml_node el = parent.first_child(); el; el = el.next_sibling()) {
+    const char* name = el.name();
+    if (std::strcmp(name, "w:p") == 0) {
+      // The paragraph mapping is the body one, so runs, formatting, hyperlinks
+      // and drawings inside a cell round trip exactly like body content.
+      cell.add_paragraph(parse_paragraph(el, media));
+    } else if (std::strcmp(name, "w:tbl") == 0) {
+      cell.add_table(parse_table(el, media));
+    } else if (std::strcmp(name, "w:sdt") == 0 || std::strcmp(name, "w:sdtContent") == 0 ||
+               std::strcmp(name, "w:ins") == 0 || std::strcmp(name, "w:moveTo") == 0 ||
+               std::strcmp(name, "w:customXml") == 0) {
+      append_cell_children(el, media, cell);
+    }
+  }
+}
+
 /// `<w:tc>`: `<w:tcPr>` followed by the cell's block children.
 TableCell parse_table_cell(pugi::xml_node node, const MediaResolver& media) {
   TableCell cell;
   for (pugi::xml_node el = node.first_child(); el; el = el.next_sibling()) {
-    const char* name = el.name();
-    if (std::strcmp(name, "w:tcPr") == 0) {
+    if (std::strcmp(el.name(), "w:tcPr") == 0) {
       cell.set_property(parse_table_cell_property(el));
-    } else if (std::strcmp(name, "w:p") == 0) {
-      // The paragraph mapping is the body one, so runs, formatting, hyperlinks
-      // and drawings inside a cell round trip exactly like body content.
-      cell.add_paragraph(parse_paragraph(el, media));
     }
-    // A nested `<w:tbl>` cannot be represented: `TableCell` stores paragraphs
-    // only, and `DocumentChild` (the type that can hold a table) is body-only.
-    // `w:sdt`, `w:customXml`, `w:altChunk` and bookmark markers inside a cell
-    // are skipped the same way, so a cell whose only content was a table is
-    // rebuilt with the empty paragraph the writer adds for a cell without
-    // blocks.
   }
+  append_cell_children(node, media, cell);
   return cell;
 }
 
@@ -1437,17 +1476,47 @@ Table parse_table(pugi::xml_node node, const MediaResolver& media) {
 // Section properties
 // ---------------------------------------------------------------------------
 
-/// Header/footer references discovered while parsing the body, plus the
-/// package relationships needed to resolve them.
-struct ParseState {
-  RelationshipMap document_rels;
-  // `r:id` -> `w:type` for `w:headerReference` / `w:footerReference`.
-  std::map<std::string, HeaderFooterType> header_reference_types;
-  std::map<std::string, HeaderFooterType> footer_reference_types;
-};
+/// Block-level children of a body-like container: paragraphs, tables and the
+/// block wrappers Word puts around them.
+///
+/// `w:sdt`/`w:sdtContent` (content controls), `w:ins` and `w:moveTo` (tracked
+/// changes) and `w:customXml` all wrap ordinary blocks, so their content is
+/// parsed rather than dropped. `w:del`/`w:moveFrom` are deliberately *not*
+/// descended into: their content is deleted or moved away, and re-emitting it as
+/// live text would resurrect content the document removed.
+void parse_block_children(pugi::xml_node parent, docx::Document& out,
+                          const MediaResolver& media, ParseState& state) {
+  for (pugi::xml_node node = parent.first_child(); node; node = node.next_sibling()) {
+    const char* name = node.name();
+    if (std::strcmp(name, "w:p") == 0) {
+      out.add_paragraph(parse_paragraph(node, media));
+    } else if (std::strcmp(name, "w:tbl") == 0) {
+      out.add_table(parse_table(node, media));
+    } else if (std::strcmp(name, "w:sectPr") == 0) {
+      parse_section_property(node, out.section_property(), &state);
+    } else if (std::strcmp(name, "w:bookmarkStart") == 0) {
+      const char* id = attr(node, "w:id");
+      const char* bookmark_name = attr(node, "w:name");
+      if (id != nullptr) {
+        out.add_bookmark_start(static_cast<std::size_t>(std::atoi(id)),
+                               bookmark_name != nullptr ? bookmark_name : "");
+      }
+    } else if (std::strcmp(name, "w:bookmarkEnd") == 0) {
+      const char* id = attr(node, "w:id");
+      if (id != nullptr) {
+        out.add_bookmark_end(static_cast<std::size_t>(std::atoi(id)));
+      }
+    } else if (std::strcmp(name, "w:sdt") == 0 || std::strcmp(name, "w:sdtContent") == 0 ||
+               std::strcmp(name, "w:ins") == 0 || std::strcmp(name, "w:moveTo") == 0 ||
+               std::strcmp(name, "w:customXml") == 0) {
+      parse_block_children(node, out, media, state);
+    }
+    // `w:del`, `w:moveFrom`, `w:altChunk`: see the comment above.
+  }
+}
 
 void parse_section_property(pugi::xml_node sect, SectionProperty& section,
-                            ParseState& state) {
+                            ParseState* state) {
   for (pugi::xml_node el = sect.first_child(); el; el = el.next_sibling()) {
     const char* name = el.name();
     if (std::strcmp(name, "w:pgSz") == 0) {
@@ -1489,15 +1558,13 @@ void parse_section_property(pugi::xml_node sect, SectionProperty& section,
       section.title_pg();
     } else if (std::strcmp(name, "w:headerReference") == 0) {
       const char* rel_id = attr(el, "r:id");
-      if (rel_id != nullptr) {
-        state.header_reference_types[rel_id] =
-            header_footer_type_from(attr(el, "w:type"));
+      if (rel_id != nullptr && state != nullptr) {
+        state->header_reference_types[rel_id] = header_footer_type_from(attr(el, "w:type"));
       }
     } else if (std::strcmp(name, "w:footerReference") == 0) {
       const char* rel_id = attr(el, "r:id");
-      if (rel_id != nullptr) {
-        state.footer_reference_types[rel_id] =
-            header_footer_type_from(attr(el, "w:type"));
+      if (rel_id != nullptr && state != nullptr) {
+        state->footer_reference_types[rel_id] = header_footer_type_from(attr(el, "w:type"));
       }
     }
     // The section property regenerates its header/footer references from the
@@ -1527,39 +1594,12 @@ Docx parse_document_xml(ZipReader& zip, ParseState& state) {
     if (std::strcmp(body.name(), "w:body") != 0) {
       continue;
     }
-    for (pugi::xml_node node = body.first_child(); node; node = node.next_sibling()) {
-      const char* name = node.name();
-      if (std::strcmp(name, "w:p") == 0) {
-        built.add_paragraph(parse_paragraph(node, media));
-      } else if (std::strcmp(name, "w:tbl") == 0) {
-        built.add_table(parse_table(node, media));
-      } else if (std::strcmp(name, "w:sectPr") == 0) {
-        parse_section_property(node, built.section_property(), state);
-      } else if (std::strcmp(name, "w:bookmarkStart") == 0) {
-        const char* id = attr(node, "w:id");
-        const char* bookmark_name = attr(node, "w:name");
-        if (id != nullptr) {
-          built.add_bookmark_start(static_cast<std::size_t>(std::atoi(id)),
-                                   bookmark_name != nullptr ? bookmark_name : "");
-        }
-      } else if (std::strcmp(name, "w:bookmarkEnd") == 0) {
-        const char* id = attr(node, "w:id");
-        if (id != nullptr) {
-          built.add_bookmark_end(static_cast<std::size_t>(std::atoi(id)));
-        }
-      }
-      // `w:sdt`, `w:customXml`, `w:altChunk`, `w:ins`, ... have no block-level
-      // counterpart in `Document` and are skipped.
-    }
+    parse_block_children(body, built, media, state);
   }
 
   builder.document(built);
   return builder;
 }
-
-// ---------------------------------------------------------------------------
-// Styles
-// ---------------------------------------------------------------------------
 
 void parse_run_property_default(pugi::xml_node node, RunPropertyDefault& out) {
   for (pugi::xml_node el = node.first_child(); el; el = el.next_sibling()) {
@@ -2025,6 +2065,140 @@ void attach_header_footer_parts(ZipReader& zip, const ParseState& state,
 }
 
 // ---------------------------------------------------------------------------
+// Document properties and settings
+// ---------------------------------------------------------------------------
+
+/// Strip the literal braces docx-rs puts around `<w15:docId w15:val>`.
+std::string unbrace(const std::string& value) {
+  if (value.size() >= 2 && value[0] == '{' && value[value.size() - 1] == '}') {
+    return value.substr(1, value.size() - 2);
+  }
+  return value;
+}
+
+CharacterSpacingValues character_spacing_from(const char* value) {
+  if (value != nullptr && std::strcmp(value, "compressPunctuation") == 0) {
+    return CharacterSpacingValues::CompressPunctuation;
+  }
+  if (value != nullptr && std::strcmp(value, "compressPunctuationAndJapaneseKana") == 0) {
+    return CharacterSpacingValues::CompressPunctuationAndJapaneseKana;
+  }
+  return CharacterSpacingValues::DoNotCompress;
+}
+
+/// Read the two compatibility settings the writer emits inside `<w:compat>`.
+void parse_compat_settings(pugi::xml_node compat, Settings& out) {
+  for (pugi::xml_node el = compat.first_child(); el; el = el.next_sibling()) {
+    const char* name = el.name();
+    if (std::strcmp(name, "w:characterSpacingControl") == 0) {
+      out.character_spacing_control(character_spacing_from(attr(el, "w:val")));
+    } else if (std::strcmp(name, "w:adjustLineHeightInTable") == 0) {
+      out.adjust_line_height_in_table();
+    }
+  }
+}
+
+/// `word/settings.xml` → `Settings`. Only the values the writer can emit are
+/// read back; anything else is left at its default.
+void parse_settings_xml(const std::string& xml, Settings& out) {
+  pugi::xml_document document;
+  load_part(xml, "word/settings.xml", document);
+  pugi::xml_node root = root_of(document, "w:settings", "word/settings.xml");
+
+  for (pugi::xml_node el = root.first_child(); el; el = el.next_sibling()) {
+    const char* name = el.name();
+    if (std::strcmp(name, "w:defaultTabStop") == 0) {
+      out.default_tab_stop(static_cast<std::uint32_t>(attr_int(el, "w:val", 840)));
+    } else if (std::strcmp(name, "w15:docId") == 0) {
+      const char* value = attr(el, "w15:val");
+      if (value != nullptr) {
+        out.doc_id(unbrace(value));
+      }
+    } else if (std::strcmp(name, "w:docVars") == 0) {
+      for (pugi::xml_node var = el.first_child(); var; var = var.next_sibling()) {
+        if (std::strcmp(var.name(), "w:docVar") != 0) {
+          continue;
+        }
+        const char* var_name = attr(var, "w:name");
+        const char* var_value = attr(var, "w:val");
+        if (var_name != nullptr && var_value != nullptr) {
+          out.add_doc_var(var_name, var_value);
+        }
+      }
+    } else if (std::strcmp(name, "w:evenAndOddHeaders") == 0) {
+      out.even_and_odd_headers();
+    } else if (std::strcmp(name, "w:compat") == 0) {
+      // The writer nests these two inside `<w:compat>`, which is where docx-rs
+      // puts them.
+      parse_compat_settings(el, out);
+    }
+  }
+}
+
+/// `docProps/core.xml` → `CoreProps`.
+void parse_core_props_xml(const std::string& xml, CoreProps& out) {
+  pugi::xml_document document;
+  load_part(xml, "docProps/core.xml", document);
+  pugi::xml_node root = root_of(document, "cp:coreProperties", "docProps/core.xml");
+
+  for (pugi::xml_node el = root.first_child(); el; el = el.next_sibling()) {
+    const char* name = el.name();
+    const std::string text = el.text().get();
+    if (std::strcmp(name, "dc:title") == 0) {
+      out.title = text;
+    } else if (std::strcmp(name, "dc:subject") == 0) {
+      out.subject = text;
+    } else if (std::strcmp(name, "dc:creator") == 0) {
+      out.creator = text;
+    } else if (std::strcmp(name, "dc:description") == 0) {
+      out.description = text;
+    } else if (std::strcmp(name, "dc:language") == 0) {
+      out.language = text;
+    } else if (std::strcmp(name, "cp:keywords") == 0) {
+      out.keywords = text;
+    } else if (std::strcmp(name, "cp:lastModifiedBy") == 0) {
+      out.last_modified_by = text;
+    } else if (std::strcmp(name, "cp:revision") == 0) {
+      out.revision = text;
+    } else if (std::strcmp(name, "dcterms:created") == 0) {
+      out.created = text;
+    } else if (std::strcmp(name, "dcterms:modified") == 0) {
+      out.updated = text;
+    }
+  }
+}
+
+/// `docProps/custom.xml` → `DocPropsCustom`.
+void parse_custom_props_xml(const std::string& xml, DocPropsCustom& out) {
+  pugi::xml_document document;
+  load_part(xml, "docProps/custom.xml", document);
+  pugi::xml_node root = root_of(document, "Properties", "docProps/custom.xml");
+
+  for (pugi::xml_node property = root.first_child(); property;
+       property = property.next_sibling()) {
+    if (std::strcmp(property.name(), "property") != 0) {
+      continue;
+    }
+    const char* name = attr(property, "name");
+    if (name == nullptr) {
+      continue;
+    }
+    // The value lives in a `vt:*` child (`vt:lpwstr` for strings, but Word also
+    // writes `vt:i4`, `vt:bool`, …); take whatever text the child carries so the
+    // value survives even if the type is one we do not name.
+    std::string value;
+    for (pugi::xml_node child = property.first_child(); child; child = child.next_sibling()) {
+      const std::string text = child.text().get();
+      if (!text.empty()) {
+        value = text;
+        break;
+      }
+    }
+    out.add_property(name, value);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Package assembly
 // ---------------------------------------------------------------------------
 
@@ -2065,6 +2239,25 @@ Docx parse_package(ZipReader& zip) {
   }
 
   attach_header_footer_parts(zip, state, builder);
+
+  // Document properties and settings, so a round trip does not silently reset
+  // the author, dates and custom properties to this library's defaults.
+  if (zip.has("word/settings.xml")) {
+    Settings settings;
+    parse_settings_xml(read_part(zip, "word/settings.xml"), settings);
+    builder.settings(settings);
+  }
+  if (zip.has("docProps/core.xml")) {
+    CoreProps props;
+    parse_core_props_xml(read_part(zip, "docProps/core.xml"), props);
+    builder.core_props(props);
+  }
+  if (zip.has("docProps/custom.xml")) {
+    DocPropsCustom custom;
+    parse_custom_props_xml(read_part(zip, "docProps/custom.xml"), custom);
+    builder.custom_props(custom);
+  }
+
   return builder;
 }
 

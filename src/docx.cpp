@@ -266,7 +266,9 @@ Docx& Docx::custom_property(const std::string& name, const std::string& value) {
 }
 
 Docx& Docx::doc_id(const std::string& id) {
+  // docx-rs stores this on the settings part (`<w15:docId>`), not on the body.
   doc_id_ = id;
+  settings_.doc_id(id);
   return *this;
 }
 

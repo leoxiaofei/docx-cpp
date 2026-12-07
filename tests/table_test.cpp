@@ -25,7 +25,15 @@
 //     compose the expected string from `build(Paragraph())` and assert that the
 //     surrounding table bytes are exact. Hard-coding another module's
 //     serialization here would make this test file fail for reasons that have
-//     nothing to do with the table model.
+//     nothing to do with the table model. The same applies to the filler
+//     paragraph docx-rs appends after a nested table in
+//     `TableContent::Table`'s `apply_if` arm.
+//   * The nested-table cases ("nested table", "p, tbl, p", "trailing paragraph
+//     rule", …) are the one group table_cell.rs has no Rust test for: their
+//     expectations come from `TableCell::build_to` itself
+//     (`apply_each` over `children` plus the `children.len() == 1` filler and
+//     the `children.is_empty()` filler), exactly like the macro-derived cases
+//     above.
 //   * docx-rs keeps some values in separate tiny nodes (`TableWidth`,
 //     `TableCellWidth`, `Justification`, `GridSpan`, `VMerge`, `VAlign`,
 //     `CantSplit`, `TableStyle`, `TableLayout`, `TableGrid`). table.h folds
@@ -493,6 +501,233 @@ TEST_CASE("table_cell::two paragraphs keep their order") {
       docx::TableCell().add_paragraph(first).add_paragraph(second);
   CHECK(build(cell) ==
         "<w:tc><w:tcPr />" + build(first) + build(second) + "</w:tc>");
+}
+
+// ---------------------------------------------------------------------------
+// documents/elements/table_cell.rs — nested tables
+//
+// docx-rs `TableCell` stores an ordered `Vec<TableCellContent>`
+// (Paragraph | Table | StructuredDataTag | TableOfContents), so a `<w:tc>` may
+// interleave `<w:p>` and `<w:tbl>`. The C++ port has to reproduce
+// `TableCell::build_to` byte for byte:
+//
+//   .apply_each(&self.children, |ch, b| match ch {
+//       TableCellContent::Paragraph(p) => b.add_child(&**p),
+//       TableCellContent::Table(t) => b.add_child(&**t)?
+//           .apply_if(self.children.len() == 1, |b| b.add_child(&Paragraph::new())),
+//       ...
+//   })?
+//   .apply_if(self.children.is_empty(), |b| b.add_child(&Paragraph::new()))?
+//
+// Two consequences are pinned below: the filler paragraph appears exactly when
+// the table is the cell's ONLY child (docx-rs does not pad `p, tbl`), and an
+// empty cell still gets one empty paragraph.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// A minimal nested table: no grid, one row, no cells.
+/// `<w:tbl><w:tblPr>…</w:tblPr><w:tblGrid /><w:tr><w:trPr /></w:tr></w:tbl>`
+docx::Table one_row_table() {
+  docx::Table table;
+  table.add_row(docx::TableRow());
+  return table;
+}
+
+const std::string kEmptyTableXml = "<w:tbl>" + kDefaultTableProperty +
+                                   "<w:tblGrid /><w:tr><w:trPr /></w:tr></w:tbl>";
+
+/// The bytes of `Paragraph::new()`. They belong to paragraph.h, so they are
+/// composed from the builder instead of being hard-coded here (file notes).
+std::string empty_paragraph_xml() { return build(docx::Paragraph()); }
+
+}  // namespace
+
+TEST_CASE("table_cell::nested table as the only child gets a filler paragraph") {
+  const docx::TableCell cell = docx::TableCell().add_table(one_row_table());
+
+  const std::string xml = build(cell);
+  CHECK(xml == "<w:tc><w:tcPr />" + kEmptyTableXml + empty_paragraph_xml() +
+                    "</w:tc>");
+
+  // The filler comes after the table, immediately before `</w:tc>`: Word
+  // requires a `<w:tc>` to end with a `<w:p>`, and here the table is the only
+  // child (`children.len() == 1`), so docx-rs pads it.
+  const std::string ending = "</w:tbl>" + empty_paragraph_xml() + "</w:tc>";
+  REQUIRE(xml.size() > ending.size());
+  CHECK(xml.compare(xml.size() - ending.size(), ending.size(), ending) == 0);
+}
+
+TEST_CASE("table_cell::p, tbl, p is emitted in insertion order") {
+  docx::Paragraph first;
+  first.add_run(docx::Run().add_text("before"));
+  docx::Paragraph last;
+  last.add_run(docx::Run().add_text("after"));
+
+  docx::TableCell cell;
+  cell.add_paragraph(first).add_table(one_row_table()).add_paragraph(last);
+
+  const std::string xml = build(cell);
+  CHECK(xml == "<w:tc><w:tcPr />" + build(first) + kEmptyTableXml +
+                    build(last) + "</w:tc>");
+
+  // Element order asserted independently of the exact bytes above.
+  const std::size_t before = xml.find(build(first));
+  const std::size_t table = xml.find("<w:tbl>");
+  const std::size_t after = xml.find(build(last));
+  REQUIRE(before != std::string::npos);
+  REQUIRE(table != std::string::npos);
+  REQUIRE(after != std::string::npos);
+  CHECK(before < table);
+  CHECK(table < after);
+  // Three children, so docx-rs appends no filler paragraph: the next `<w:p`
+  // after the table is the `after` paragraph itself (and nothing follows it).
+  CHECK(xml.find("<w:p ", table + 1) == after);
+  CHECK(xml.find("<w:p ", after + 1) == std::string::npos);
+}
+
+TEST_CASE("table_cell::trailing paragraph rule is the docx-rs one") {
+  // A table that is the cell's *only* child is padded; a cell of `p, tbl` is
+  // not (`children.len() == 2` makes `apply_if` false), so the cell ends with
+  // `</w:tbl>` even though Word wants a paragraph last. Pinned so that
+  // "fixing" it becomes a deliberate, visible decision instead of an accident.
+  docx::Paragraph lead;
+  lead.add_run(docx::Run().add_text("lead"));
+  const docx::TableCell cell =
+      docx::TableCell().add_paragraph(lead).add_table(one_row_table());
+
+  const std::string xml = build(cell);
+  CHECK(xml == "<w:tc><w:tcPr />" + build(lead) + kEmptyTableXml + "</w:tc>");
+
+  const std::string ending = "</w:tbl></w:tc>";
+  REQUIRE(xml.size() > ending.size());
+  CHECK(xml.compare(xml.size() - ending.size(), ending.size(), ending) == 0);
+
+  // ... while a cell with no children at all is still padded once.
+  docx::TableCell empty;
+  CHECK(empty.child_count() == 0u);
+  CHECK(build(empty) ==
+        "<w:tc><w:tcPr />" + empty_paragraph_xml() + "</w:tc>");
+}
+
+TEST_CASE("table_cell::paragraphs() keeps only the paragraphs, in order") {
+  docx::Paragraph a;
+  a.add_run(docx::Run().add_text("a"));
+  docx::Paragraph b;
+  b.add_run(docx::Run().add_text("b"));
+
+  // A nested table whose own cell holds a paragraph: that paragraph lives in
+  // the nested cell and must never show up in the outer `paragraphs()`.
+  docx::Paragraph inner_paragraph;
+  inner_paragraph.add_run(docx::Run().add_text("inner"));
+  docx::Table inner = one_row_table();
+  inner.add_row(docx::TableRow().add_cell(
+      docx::TableCell().add_paragraph(inner_paragraph)));
+
+  docx::TableCell cell;
+  cell.add_paragraph(a).add_table(inner).add_paragraph(b);
+
+  const std::vector<docx::Paragraph>& paragraphs = cell.paragraphs();
+  REQUIRE(paragraphs.size() == 2u);
+  CHECK(build(paragraphs[0]) == build(a));
+  CHECK(build(paragraphs[1]) == build(b));
+  CHECK(cell.child_count() == 3u);
+
+  // The reference is to a member, so adding a paragraph changes its contents
+  // but never invalidates it.
+  cell.add_paragraph(docx::Paragraph());
+  CHECK(&cell.paragraphs() == &paragraphs);
+  CHECK(cell.paragraphs().size() == 3u);
+  CHECK(cell.child_count() == 4u);
+}
+
+TEST_CASE("table_cell::children() lists paragraphs and tables in order") {
+  docx::TableCell cell;
+  cell.add_paragraph(docx::Paragraph())
+      .add_table(one_row_table())
+      .add_paragraph(docx::Paragraph());
+
+  const std::vector<docx::TableCellContent> children = cell.children();
+  REQUIRE(children.size() == 3u);
+  CHECK(children[0].is_paragraph());
+  CHECK(children[1].is_table());
+  CHECK(children[2].is_paragraph());
+  CHECK(children[1].kind() == docx::TableCellContent::Kind::Table);
+  CHECK(build(children[1].table()) == kEmptyTableXml);
+  CHECK(build(children[0]) == build(docx::Paragraph()));
+  // A child view serializes exactly like the element it views.
+  CHECK(build(children[1]) == kEmptyTableXml);
+}
+
+TEST_CASE("table_cell::nested tables keep the cell a copyable value") {
+  docx::Table inner = one_row_table();
+  docx::TableCell cell = docx::TableCell().add_table(inner);
+  const std::string expected = build(cell);
+  CHECK(cell.paragraphs().empty());
+
+  // The cell owns an immutable copy: mutating the source afterwards must not
+  // leak in, the same contract `DocumentChild::of(const Table&)` has.
+  inner.add_row(docx::TableRow());
+  CHECK(build(cell) == expected);
+
+  docx::TableCell copy(cell);
+  CHECK(build(copy) == expected);
+
+  docx::TableCell assigned;
+  assigned = cell;
+  CHECK(build(assigned) == expected);
+
+  docx::TableCell moved(std::move(copy));
+  CHECK(build(moved) == expected);
+
+  // ... and the nested table survives a trip through a `std::vector<TableRow>`.
+  std::vector<docx::TableRow> rows;
+  rows.push_back(docx::TableRow().add_cell(moved));
+  CHECK(build(rows[0]) == "<w:tr><w:trPr />" + expected + "</w:tr>");
+}
+
+TEST_CASE("table_cell::nested table numbering flips the cell flag") {
+  // docx-rs `add_table`: `if t.has_numbering { self.has_numbering = true }`.
+  // (`add_paragraph` does the same for `p.has_numbering`, but the C++
+  // `Paragraph` contract does not expose numbering — see table.h.)
+  docx::Table inner = one_row_table();
+  CHECK(!docx::TableCell().add_table(inner).has_numbering());
+
+  inner.set_has_numbering(true);
+  CHECK(docx::TableCell().add_table(inner).has_numbering());
+
+  const docx::TableCell numbered = docx::TableCell().add_table(inner);
+  CHECK(numbered.has_numbering());
+  CHECK(docx::TableCell(numbered).has_numbering());  // survives a copy
+}
+
+TEST_CASE("table_cell::tables nest recursively") {
+  // Depth 3: an outer cell holding a table whose cell holds another table.
+  docx::TableCell deepest;
+  docx::Paragraph deep_paragraph;
+  deep_paragraph.add_run(docx::Run().add_text("deep"));
+  deepest.add_paragraph(deep_paragraph);
+  docx::Table level3;
+  level3.add_row(docx::TableRow().add_cell(deepest));
+
+  docx::TableCell level2_cell;
+  level2_cell.add_paragraph(docx::Paragraph());
+  level2_cell.add_table(level3);  // two children: no filler paragraph
+  docx::Table level2;
+  level2.add_row(docx::TableRow().add_cell(level2_cell));
+
+  const docx::TableCell outer = docx::TableCell().add_table(level2);
+  const std::string xml = build(outer);
+  CHECK(xml ==
+        "<w:tc><w:tcPr />" + build(level2) + empty_paragraph_xml() + "</w:tc>");
+
+  std::size_t tables = 0;
+  for (std::size_t pos = xml.find("<w:tbl>"); pos != std::string::npos;
+       pos = xml.find("<w:tbl>", pos + 1)) {
+    ++tables;
+  }
+  CHECK(tables == 2u);  // level2 and level3 (<w:tblPr>/<w:tblGrid> excluded)
+  CHECK(xml.find(">deep<") != std::string::npos);
 }
 
 // ---------------------------------------------------------------------------

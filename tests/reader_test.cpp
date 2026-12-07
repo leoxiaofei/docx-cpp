@@ -597,6 +597,143 @@ TEST_CASE("reader: comment range markers survive") {
 // Errors
 // ---------------------------------------------------------------------------
 
+TEST_CASE("reader: block-level wrappers are descended into, deletions are not") {
+  // `w:sdt`/`w:ins` wrap live content, `w:del` holds removed content.
+  const std::string body =
+      "<w:sdt><w:sdtContent><w:p><w:r><w:t>inside control</w:t></w:r></w:p>"
+      "</w:sdtContent></w:sdt>"
+      "<w:ins w:id=\"1\" w:author=\"a\"><w:p><w:r><w:t>inserted</w:t></w:r></w:p></w:ins>"
+      "<w:del w:id=\"2\" w:author=\"a\"><w:p><w:r><w:delText>deleted</w:delText></w:r></w:p></w:del>";
+
+  docx::Docx base;
+  base.add_paragraph(docx::Paragraph().add_run(docx::Run().add_text("anchor")));
+
+  const std::string document =
+      "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+      "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+      "<w:body>" + body + "</w:body></w:document>";
+
+  docx::Docx round =
+      docx::read_docx(to_bytes(with_part(base.pack_to_string(), "word/document.xml", document)));
+  const std::string rebuilt = round.build().document;
+
+  CHECK(contains(rebuilt, ">inside control<"));
+  CHECK(contains(rebuilt, ">inserted<"));
+  CHECK(!contains(rebuilt, ">deleted<"));
+}
+
+TEST_CASE("reader: a sectPr inside pPr becomes a section-level paragraph property") {
+  const std::string body =
+      "<w:p><w:pPr><w:sectPr><w:pgSz w:w=\"1000\" w:h=\"2000\" /></w:sectPr></w:pPr>"
+      "<w:r><w:t>section break</w:t></w:r></w:p>";
+
+  docx::Docx base;
+  base.add_paragraph(docx::Paragraph().add_run(docx::Run().add_text("anchor")));
+
+  const std::string document =
+      "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+      "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+      "<w:body>" + body + "</w:body></w:document>";
+
+  docx::Docx round =
+      docx::read_docx(to_bytes(with_part(base.pack_to_string(), "word/document.xml", document)));
+  const std::string rebuilt = round.build().document;
+
+  CHECK(contains(rebuilt, "<w:sectPr>"));
+  CHECK(contains(rebuilt, "<w:pgSz w:w=\"1000\" w:h=\"2000\" />"));
+}
+
+TEST_CASE("reader: core properties survive a round trip") {
+  docx::Docx builder;
+  builder.add_paragraph(docx::Paragraph().add_run(docx::Run().add_text("body")));
+  builder.title("A title");
+  builder.creator("An author");
+  builder.created_at("2020-02-02T00:00:00Z");
+
+  docx::Docx round = docx::read_docx(to_bytes(builder.pack_to_string()));
+  const std::string core = round.build().core;
+
+  CHECK(contains(core, ">A title<"));
+  CHECK(contains(core, ">An author<"));
+  CHECK(contains(core, "2020-02-02T00:00:00Z"));
+}
+
+TEST_CASE("reader: custom properties survive a round trip") {
+  docx::Docx builder;
+  builder.add_paragraph(docx::Paragraph().add_run(docx::Run().add_text("body")));
+  builder.custom_property("Project", "docx-cpp");
+
+  docx::Docx round = docx::read_docx(to_bytes(builder.pack_to_string()));
+  const std::string custom = round.build().custom;
+
+  CHECK(contains(custom, "name=\"Project\""));
+  CHECK(contains(custom, ">docx-cpp<"));
+}
+
+TEST_CASE("reader: settings survive a round trip") {
+  docx::Docx builder;
+  builder.add_paragraph(docx::Paragraph().add_run(docx::Run().add_text("body")));
+  builder.doc_id("ABC123");
+
+  docx::Docx round = docx::read_docx(to_bytes(builder.pack_to_string()));
+  const std::string settings = round.build().settings;
+
+  // The writer wraps the id in braces; the reader must not double them.
+  CHECK(contains(settings, "w15:val=\"{ABC123}\""));
+  CHECK(!contains(settings, "{{"));
+}
+
+TEST_CASE("reader: a nested table inside a cell survives the round trip") {
+  const std::string inner =
+      "<w:tbl><w:tblPr><w:tblW w:w=\"0\" w:type=\"auto\" /></w:tblPr><w:tblGrid />"
+      "<w:tr><w:tc><w:p><w:r><w:t>deep</w:t></w:r></w:p></w:tc></w:tr></w:tbl>";
+  const std::string body =
+      "<w:tbl><w:tblPr />"
+      "<w:tr><w:tc><w:p><w:r><w:t>outer</w:t></w:r></w:p>" + inner + "</w:tc></w:tr>"
+      "</w:tbl>";
+
+  docx::Docx base;
+  base.add_paragraph(docx::Paragraph().add_run(docx::Run().add_text("anchor")));
+
+  const std::string document =
+      "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+      "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+      "<w:body>" + body + "</w:body></w:document>";
+
+  docx::Docx round =
+      docx::read_docx(to_bytes(with_part(base.pack_to_string(), "word/document.xml", document)));
+  const std::string rebuilt = round.build().document;
+
+  CHECK(count_of(rebuilt, "<w:tbl>") == 2);
+  CHECK(contains(rebuilt, ">outer<"));
+  CHECK(contains(rebuilt, ">deep<"));
+  // The outer cell holds a paragraph and a table, so the writer adds no filler.
+  CHECK(count_of(rebuilt, "<w:tc>") == 2);
+}
+
+TEST_CASE("reader: a docVar value with quotes is re-escaped, not emitted raw") {
+  // Word stores arbitrary JSON in `w:docVar`, so the decoded value contains
+  // quotes; writing it back unescaped would produce an unparseable part.
+  const std::string settings =
+      "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+      "<w:settings xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+      "<w:docVars><w:docVar w:name=\"comment\" w:val=\"{&quot;id&quot;:&quot;abc&quot;}\"/>"
+      "</w:docVars></w:settings>";
+
+  docx::Docx base;
+  base.add_paragraph(docx::Paragraph().add_run(docx::Run().add_text("body")));
+
+  const std::string package = with_part(base.pack_to_string(), "word/settings.xml", settings);
+
+  // Reading succeeds only if the rebuilt part is well-formed.
+  docx::Docx round = docx::read_docx(to_bytes(package));
+  const std::string rebuilt = round.build().settings;
+
+  CHECK(contains(rebuilt, "w:name=\"comment\""));
+  CHECK(contains(rebuilt, "&quot;id&quot;"));
+  CHECK(!contains(rebuilt, "{\"id\""));
+}
+
 TEST_CASE("reader: rejects a package without word/document.xml") {
   docx::ZipWriter zip = docx::ZipWriter::create_memory();
   zip.add_file("hello.txt", "not a docx");

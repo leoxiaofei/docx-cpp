@@ -2,6 +2,8 @@
 
 #include <utility>
 
+#include "docx/escape.h"
+
 namespace docx {
 namespace {
 
@@ -112,8 +114,11 @@ void Settings::build_to(xml::EventWriter& writer) const {
     writer.start("w:docVars");
     for (const std::pair<std::string, std::string>& doc_var : doc_vars_) {
       writer.start("w:docVar");
-      writer.attr("w:name", doc_var.first);
-      writer.attr("w:val", doc_var.second);
+      // docVar values are arbitrary user data and are written into an attribute,
+      // so they have to be escaped; a value holding `"` or `&` would otherwise
+      // produce a settings part that no XML parser accepts.
+      writer.attr("w:name", escape_owned(doc_var.first));
+      writer.attr("w:val", escape_owned(doc_var.second));
       writer.end();
     }
     writer.end();

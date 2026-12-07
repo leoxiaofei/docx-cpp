@@ -200,9 +200,10 @@ maps paragraphs, runs and formatting, styles and doc defaults, numbering,
 tables, hyperlinks (resolving `r:id` through the rels), inline images (the bytes
 come back out of `word/media/`), comment ranges and footnote references.
 
-Round-tripping the 71 `.docx` fixtures shipped with docx-rs rebuilds 67 of them
-byte-stably; the three that are rejected carry their main part under
-`word/document2.xml`, which is not a layout this reader accepts.
+Round-tripping the 71 `.docx` fixtures shipped with docx-rs rebuilds 68 of them
+**byte-stably** — a fixture is read, rebuilt, read again and rebuilt again, and
+the two rebuilds must be identical. The three that are rejected carry their main
+part under `word/document2.xml`, which is not a layout this reader accepts.
 
 ## API mapping
 
@@ -287,16 +288,15 @@ ctest --test-dir build -V
 `tests/` is doctest-based, one file per module (`run_test.cpp`,
 `paragraph_test.cpp`, `table_test.cpp`, `styles_test.cpp`, `numbering_test.cpp`,
 `package_parts_test.cpp`, `drawing_test.cpp`, `docx_test.cpp`,
-`reader_test.cpp`). The suite covers ~230 cases / ~450 assertions; the writer
+`reader_test.cpp`). The suite covers ~240 cases / ~500 assertions; the writer
 tests assert the same literal XML strings as the upstream Rust tests, and the
 reader tests are round trips through the package.
 
 CI runs the build and the suite on Linux (gcc and clang), macOS (clang) and Windows (MSVC), generates the example documents and validates them with python-docx, and builds the Rust reference benchmark — see [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 
 The reader was additionally exercised against the 71 `.docx` fixtures that ship
-with docx-rs: 67 read → rebuild → re-read stably, 3 are rejected because their
-main part is `word/document2.xml`, and 1 differs only in hyperlink relationship
-id renumbering.
+with docx-rs: 68 rebuild byte-stably across two round trips, and the 3 that are
+rejected carry their main part under `word/document2.xml`.
 
 ## Known limitations
 
@@ -315,21 +315,28 @@ document properties.
 hyperlinks and images.
 
 Not ported yet: table-of-contents fields, structured data tags (content
-controls), custom XML items, floating/anchored drawings, text boxes, shapes and
-charts, the `commentsExtended` part, `w:ins`/`w:del` tracked changes, and
-multiple sections (only the final body-level `sectPr` is read). The reader also
-does not read `word/settings.xml` or `docProps/*`, so those parts fall back to
-defaults on a round trip.
+controls — the reader descends into `w:sdt` to keep the content, but the control
+itself is not modelled), custom XML items, floating/anchored drawings, text
+boxes, shapes and charts, the `commentsExtended` part, and tracked-change
+semantics (the reader keeps inserted text and skips deleted text rather than
+recording either).
 
 On the reading side specifically, tables are reconstructed from `tblPr` /
 `trPr` / `tcPr` (style, width, alignment, layout, borders, margins, indent,
 position, `gridSpan`, `vMerge`, `vAlign`, `textDirection`, shading, row height,
-`cantSplit`, `tblHeader`) with their paragraphs parsed like body content. What is
-still dropped or canonicalised: **nested tables** (a `TableCell` holds paragraphs
-only), tables wrapped in `w:sdt`/`w:ins`/`w:customXml`, tables inside
-`comments.xml`/`footnotes.xml`, and properties whose model has no field
-(`tblLook`, `gridBefore`/`gridAfter`, `noWrap`, `tcFitText`, and similar). Child
-and attribute order is re-emitted canonically, and a false toggle such as
+`cantSplit`, `tblHeader`) with their paragraphs parsed like body content, and
+**nested tables** are kept as ordered cell children. Block wrappers
+(`w:sdt`/`w:sdtContent`, `w:ins`, `w:moveTo`, `w:customXml`) are descended into;
+`w:del`/`w:moveFrom` are skipped, because re-emitting removed content as live
+text would be worse than dropping it. A `sectPr` inside `w:pPr` (a section break)
+is read onto the paragraph, `word/settings.xml`, `docProps/core.xml` and
+`docProps/custom.xml` are read back, and values that the writer emits into
+attributes are re-escaped so a round trip cannot produce malformed XML.
+
+What is still dropped or canonicalised: tables inside `comments.xml` /
+`footnotes.xml`, and properties whose model has no field (`tblLook`,
+`gridBefore`/`gridAfter`, `noWrap`, `tcFitText`, and similar). Child and
+attribute order is re-emitted canonically, and a false toggle such as
 `<w:cantSplit w:val="0"/>` is dropped rather than preserved. Tables written by
 this library round-trip byte-identically.
 
