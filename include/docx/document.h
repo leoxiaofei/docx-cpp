@@ -1,0 +1,194 @@
+// The document body: `<w:document>`, plus the `<w:hdr>` / `<w:ftr>` parts.
+//
+// Mirrors docx-rs `src/documents/{document,header,footer}.rs` and
+// `src/xml_builder/{document,header,footer}.rs`.
+#pragma once
+
+#include <cstddef>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "docx/build_xml.h"
+#include "docx/paragraph.h"
+#include "docx/run.h"
+#include "docx/section_property.h"
+#include "docx/table.h"
+
+namespace docx {
+
+class Document;
+class Header;
+class Footer;
+
+/// One block-level child of a document body.
+///
+/// Paragraphs are stored inline (they are the overwhelmingly common case);
+/// tables are reference counted so a `DocumentChild` stays cheap to copy.
+class DocumentChild {
+ public:
+  enum class Kind { Paragraph, Table, BookmarkStart, BookmarkEnd };
+
+  static DocumentChild of(const Paragraph& p) {
+    DocumentChild c(Kind::Paragraph);
+    c.paragraph_ = p;
+    return c;
+  }
+  /// Move overload: avoids a full Paragraph copy on the hot construction path.
+  static DocumentChild of(Paragraph&& p) { return DocumentChild(std::move(p)); }
+  static DocumentChild of(const Table& t) {
+    DocumentChild c(Kind::Table);
+    c.table_ = std::make_shared<const Table>(t);
+    return c;
+  }
+  static DocumentChild of(Table&& t) {
+    DocumentChild c(Kind::Table);
+    c.table_ = std::make_shared<const Table>(std::move(t));
+    return c;
+  }
+  static DocumentChild of(const BookmarkStart& b) {
+    DocumentChild c(Kind::BookmarkStart);
+    c.bookmark_id_ = b.id();
+    c.bookmark_name_ = b.name();
+    return c;
+  }
+  static DocumentChild of(const BookmarkEnd& b) {
+    DocumentChild c(Kind::BookmarkEnd);
+    c.bookmark_id_ = b.id();
+    return c;
+  }
+
+  Kind kind() const { return kind_; }
+  const Paragraph& paragraph() const { return paragraph_; }
+
+  /// In-place construction from a paragraph: lets `Document` emplace children
+  /// instead of building a temporary DocumentChild (which is >1 KiB).
+  explicit DocumentChild(Paragraph&& p) : kind_(Kind::Paragraph), paragraph_(std::move(p)) {}
+  explicit DocumentChild(Table&& t)
+      : kind_(Kind::Table),
+        paragraph_(),
+        table_(std::make_shared<const Table>(std::move(t))) {}
+
+  void build_to(xml::EventWriter& w) const;
+
+ private:
+  explicit DocumentChild(Kind kind) : kind_(kind), paragraph_() {}
+
+  Kind kind_;
+  Paragraph paragraph_;
+  std::shared_ptr<const Table> table_;
+  std::size_t bookmark_id_ = 0;
+  std::string bookmark_name_;
+};
+
+/// `<w:document …><w:body>…</w:body></w:document>` — the main part.
+class Document : public BuildXML {
+ public:
+  Document() = default;
+
+  Document& add_paragraph(const Paragraph& p) {
+    children_.push_back(DocumentChild::of(p));
+    return *this;
+  }
+  Document& add_paragraph(Paragraph&& p) {
+    children_.emplace_back(std::move(p));
+    return *this;
+  }
+  Document& add_table(const Table& t) {
+    children_.push_back(DocumentChild::of(t));
+    return *this;
+  }
+  Document& add_table(Table&& t) {
+    children_.emplace_back(std::move(t));
+    return *this;
+  }
+  Document& add_bookmark_start(std::size_t id, const std::string& name) {
+    children_.push_back(DocumentChild::of(BookmarkStart(id, name)));
+    return *this;
+  }
+  Document& add_bookmark_end(std::size_t id) {
+    children_.push_back(DocumentChild::of(BookmarkEnd(id)));
+    return *this;
+  }
+  Document& add_child(const DocumentChild& child) {
+    children_.push_back(child);
+    return *this;
+  }
+
+  SectionProperty& section_property() { return section_property_; }
+  const SectionProperty& section_property() const { return section_property_; }
+
+  std::size_t child_count() const { return children_.size(); }
+  const std::vector<DocumentChild>& children() const { return children_; }
+
+  /// Serializes the whole part including the XML declaration.
+  void build_to(xml::EventWriter& w) const;
+
+ private:
+  std::vector<DocumentChild> children_;
+  SectionProperty section_property_;
+};
+
+/// One block-level child of a header or footer part.
+class HeaderChild {
+ public:
+  enum class Kind { Paragraph, Table };
+
+  static HeaderChild of(const Paragraph& p) {
+    HeaderChild c(Kind::Paragraph);
+    c.paragraph_ = p;
+    return c;
+  }
+  static HeaderChild of(const Table& t) {
+    HeaderChild c(Kind::Table);
+    c.table_ = std::make_shared<Table>(t);
+    return c;
+  }
+
+  void build_to(xml::EventWriter& w) const;
+
+ private:
+  explicit HeaderChild(Kind kind) : kind_(kind), paragraph_() {}
+
+  Kind kind_;
+  Paragraph paragraph_;
+  std::shared_ptr<const Table> table_;
+};
+
+/// `<w:hdr …>` part.
+class Header : public BuildXML {
+ public:
+  Header& add_paragraph(const Paragraph& p) {
+    children_.push_back(HeaderChild::of(p));
+    return *this;
+  }
+  Header& add_table(const Table& t) {
+    children_.push_back(HeaderChild::of(t));
+    return *this;
+  }
+
+  void build_to(xml::EventWriter& w) const;
+
+ private:
+  std::vector<HeaderChild> children_;
+};
+
+/// `<w:ftr …>` part.
+class Footer : public BuildXML {
+ public:
+  Footer& add_paragraph(const Paragraph& p) {
+    children_.push_back(HeaderChild::of(p));
+    return *this;
+  }
+  Footer& add_table(const Table& t) {
+    children_.push_back(HeaderChild::of(t));
+    return *this;
+  }
+
+  void build_to(xml::EventWriter& w) const;
+
+ private:
+  std::vector<HeaderChild> children_;
+};
+
+}  // namespace docx

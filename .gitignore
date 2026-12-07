@@ -1,0 +1,32 @@
+# Build output
+build/
+build-*/
+out/
+out-*/
+*.obj
+*.o
+*.lib
+*.a
+*.pdb
+*.ilk
+*.exe
+*.dll
+
+# IDE
+.vs/
+.vscode/
+.idea/
+CMakeUserPresets.json
+*.vcxproj*
+*.sln
+
+# Scratch / local reference checkout
+.scratch/
+
+# Rust benchmark harness
+bench/rust/target/
+bench/rust/Cargo.lock
+
+# Generated artefacts
+*.docx
+!tests/fixtures/*.docx

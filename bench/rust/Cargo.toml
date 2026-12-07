@@ -1,0 +1,15 @@
+[package]
+name = "docx-rs-bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Reference implementation, vendored as a git submodule under third_party.
+[dependencies]
+docx-rs = { path = "../../third_party/docx-rs/docx-core", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"

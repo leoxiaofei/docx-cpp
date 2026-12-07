@@ -1,0 +1,12 @@
+# Normalize line endings so the sources are identical on every platform.
+* text=auto eol=lf
+
+# Windows-only helpers keep CRLF so they run in older PowerShell hosts.
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary / generated
+*.docx binary
+*.png binary
+*.wasm binary
