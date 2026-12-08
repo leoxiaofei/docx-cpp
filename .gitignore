@@ -21,6 +21,10 @@ CMakeUserPresets.json
 *.vcxproj*
 *.sln
 
+# Python bytecode from the audit tool
+__pycache__/
+*.pyc
+
 # Scratch / local reference checkout
 .scratch/
 

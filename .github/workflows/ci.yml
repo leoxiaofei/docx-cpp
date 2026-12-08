@@ -101,6 +101,30 @@ jobs:
           if-no-files-found: error
 
   # ---------------------------------------------------------------------------
+  # Content-fidelity gate: re-save every docx-rs fixture and check that each
+  # feature marker survives. Compared against tools/fixture_baseline.json, which
+  # lists the losses the roadmap has not fixed yet.
+  # ---------------------------------------------------------------------------
+  fidelity-audit:
+    name: linux / fixture fidelity audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Configure and build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel
+
+      - name: Audit round-trip fidelity
+        run: >
+          python3 tools/fixture_audit.py
+          --fixtures third_party/docx-rs/fixtures
+          --roundtrip build/tools/docx_roundtrip
+
+  # ---------------------------------------------------------------------------
   # The Rust reference must still build, because the benchmark comparison and
   # the "output parity" claim both depend on it.
   # ---------------------------------------------------------------------------

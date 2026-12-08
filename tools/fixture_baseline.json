@@ -1,0 +1,36 @@
+{
+  "allowed_marker_losses": {
+    "alternate content": 3,
+    "content control": 4,
+    "field": 7,
+    "floating image": 6,
+    "image": 5,
+    "table": 1,
+    "table look": 1,
+    "text box / shape": 2,
+    "tracked delete": 7,
+    "tracked insert": 7,
+    "vml pict": 4
+  },
+  "categories": {
+    "alternate content": "mc:AlternateContent fallbacks (roadmap phase 6)",
+    "content control": "w:sdt properties; the content is kept, the control shell is not (phase 5)",
+    "field": "w:fldChar / w:fldSimple field structure (roadmap phase 3)",
+    "floating image": "wp:anchor positioning is not modelled (roadmap phase 4)",
+    "image": "pictures that are anchored, VML or inside a text box, so there is no inline Pic to keep",
+    "table": "tables inside word/comments.xml -- Comment holds paragraphs only",
+    "table look": "w:tblLook inside a comment table (same limitation as above)",
+    "text box / shape": "w:txbxContent and wps:wsp (roadmap phase 6)",
+    "tracked delete": "w:del content is skipped rather than resurrected (phase 2)",
+    "tracked insert": "w:ins revision metadata (roadmap phase 2)",
+    "vml pict": "legacy VML shapes and text boxes (roadmap phase 6)"
+  },
+  "note": [
+    "Known content losses when a fixture is read and written again, per marker.",
+    "Produced by tools/fixture_audit.py; the counts are the number of the 71",
+    "docx-rs fixtures whose source contains the marker but whose rebuilt package",
+    "does not. Lower a number when a loss is fixed; adding or raising one needs a",
+    "reviewed reason, because it means content a user can see stops surviving a",
+    "save. Each entry maps to a phase in the roadmap."
+  ]
+}

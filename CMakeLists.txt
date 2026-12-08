@@ -12,6 +12,7 @@ project(docx-cpp
 option(DOCX_BUILD_TESTS      "Build the unit tests"               ON)
 option(DOCX_BUILD_BENCH      "Build the benchmark executables"    ON)
 option(DOCX_BUILD_EXAMPLES   "Build the example programs"         ON)
+option(DOCX_BUILD_TOOLS      "Build the fixture-audit helper"     ON)
 option(DOCX_WARN_AS_ERROR    "Treat compiler warnings as errors"  OFF)
 option(DOCX_USE_SYSTEM_ZLIB  "Link the system zlib instead of the bundled miniz" OFF)
 
@@ -165,6 +166,10 @@ endif()
 
 if(DOCX_BUILD_BENCH)
   add_subdirectory(bench)
+endif()
+
+if(DOCX_BUILD_TOOLS)
+  add_subdirectory(tools)
 endif()
 
 # ---------------------------------------------------------------------------

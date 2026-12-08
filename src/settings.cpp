@@ -57,6 +57,17 @@ Settings& Settings::adjust_line_height_in_table() {
   return *this;
 }
 
+Settings& Settings::footnote_ids(std::vector<int> ids) {
+  footnote_ids_ = std::move(ids);
+  has_footnote_pr_ = true;
+  return *this;
+}
+
+Settings& Settings::endnote_ids(std::vector<int> ids) {
+  endnote_ids_ = std::move(ids);
+  has_endnote_pr_ = true;
+  return *this;
+}
 Settings& Settings::character_spacing_control(CharacterSpacingValues value) {
   character_spacing_control_ = value;
   return *this;
@@ -126,6 +137,23 @@ void Settings::build_to(xml::EventWriter& writer) const {
 
   if (even_and_odd_headers_) {
     writer.start("w:evenAndOddHeaders").end();
+  }
+
+  // Footnote/endnote separator ids. docx-rs does not emit these; they are
+  // carried so a re-written document keeps the numbering a reader relies on.
+  if (has_footnote_pr_) {
+    writer.start("w:footnotePr");
+    for (std::size_t i = 0; i < footnote_ids_.size(); ++i) {
+      writer.start("w:footnote").attr_int("w:id", footnote_ids_[i]).end();
+    }
+    writer.end();
+  }
+  if (has_endnote_pr_) {
+    writer.start("w:endnotePr");
+    for (std::size_t i = 0; i < endnote_ids_.size(); ++i) {
+      writer.start("w:endnote").attr_int("w:id", endnote_ids_[i]).end();
+    }
+    writer.end();
   }
 
   writer.end();

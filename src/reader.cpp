@@ -118,6 +118,15 @@ bool toggle_value(pugi::xml_node node) {
          std::strcmp(value, "off") != 0;
 }
 
+/// Same decoding for an attribute value that was already read out.
+bool toggle_value_from(const char* value) {
+  if (value == nullptr) {
+    return true;
+  }
+  return std::strcmp(value, "0") != 0 && std::strcmp(value, "false") != 0 &&
+         std::strcmp(value, "off") != 0;
+}
+
 /// Character data of an element. pugixml has already decoded the entities, and
 /// the model constructors (`Text`, `Style::name`, ...) escape them again.
 std::string text_of(pugi::xml_node node) { return node.text().get(); }
@@ -1310,8 +1319,23 @@ TableProperty parse_table_property(pugi::xml_node node) {
       }
     } else if (std::strcmp(name, "w:tblpPr") == 0) {
       property.position(parse_table_position(el));
+    } else if (std::strcmp(name, "w:tblLook") == 0) {
+      // Not modelled by docx-rs; carried so table banding survives a rewrite.
+      TableLook look;
+      if (const char* val = attr(el, "w:val")) look.val = std::string(val);
+      if (const char* v = attr(el, "w:firstRow")) look.first_row = toggle_value_from(v);
+      if (const char* v = attr(el, "w:lastRow")) look.last_row = toggle_value_from(v);
+      if (const char* v = attr(el, "w:firstColumn")) {
+        look.first_column = toggle_value_from(v);
+      }
+      if (const char* v = attr(el, "w:lastColumn")) {
+        look.last_column = toggle_value_from(v);
+      }
+      if (const char* v = attr(el, "w:noHBand")) look.no_h_band = toggle_value_from(v);
+      if (const char* v = attr(el, "w:noVBand")) look.no_v_band = toggle_value_from(v);
+      property.look(look);
     }
-    // `w:tblLook`, `w:tblCaption`, `w:tblDescription`, `w:tblOverlap`,
+    // `w:tblCaption`, `w:tblDescription`, `w:tblOverlap`,
     // `w:tblStyleRowBandSize`, `w:tblStyleColBandSize`, `w:shd` and
     // `w:tblPrChange` have no counterpart in `TableProperty` and are skipped.
   }
@@ -1339,10 +1363,19 @@ TableRowProperty parse_table_row_property(pugi::xml_node node) {
       }
     } else if (std::strcmp(name, "w:jc") == 0) {
       property.alignment(alignment_from(attr(el, "w:val")));
+    } else if (std::strcmp(name, "w:gridBefore") == 0) {
+      std::size_t slots = 0;
+      if (parse_size(attr(el, "w:val"), slots)) {
+        property.grid_before(slots);
+      }
+    } else if (std::strcmp(name, "w:gridAfter") == 0) {
+      std::size_t slots = 0;
+      if (parse_size(attr(el, "w:val"), slots)) {
+        property.grid_after(slots);
+      }
     }
-    // `w:gridBefore`, `w:gridAfter`, `w:wBefore`, `w:wAfter`, `w:divId`,
-    // `w:hidden`, `w:ins`, `w:del` and `w:trPrChange` have no counterpart in
-    // `TableRowProperty` and are skipped.
+    // `w:wBefore`, `w:wAfter`, `w:divId`, `w:hidden`, `w:ins`, `w:del` and
+    // `w:trPrChange` have no counterpart in `TableRowProperty` and are skipped.
   }
   return property;
 }
@@ -1382,10 +1415,17 @@ TableCellProperty parse_table_cell_property(pugi::xml_node node) {
       }
     } else if (std::strcmp(name, "w:shd") == 0) {
       property.shading(parse_table_shading(el));
+    } else if (std::strcmp(name, "w:noWrap") == 0) {
+      if (toggle_value(el)) {
+        property.no_wrap();
+      }
+    } else if (std::strcmp(name, "w:tcFitText") == 0) {
+      if (toggle_value(el)) {
+        property.fit_text();
+      }
     }
-    // `w:noWrap`, `w:tcFitText`, `w:hideMark`, `w:headers`, `w:cellIns`,
-    // `w:cellDel`, `w:cellMerge` and `w:tcPrChange` have no counterpart in
-    // `TableCellProperty` and are skipped.
+    // `w:hideMark`, `w:headers`, `w:cellIns`, `w:cellDel`, `w:cellMerge` and
+    // `w:tcPrChange` have no counterpart in `TableCellProperty` and are skipped.
   }
   return property;
 }
@@ -1991,6 +2031,26 @@ HeaderFooterType reference_type(const ParseState& state, bool header,
   return HeaderFooterType::Default;
 }
 
+/// Block children of a header/footer part, descending into the same wrappers the
+/// body walker handles (`w:sdt` around a page-number field is common).
+template <class AddParagraph, class AddTable>
+void parse_hf_blocks(pugi::xml_node parent, const MediaResolver& media,
+                     AddParagraph& add_paragraph, AddTable& add_table) {
+  for (pugi::xml_node el = parent.first_child(); el; el = el.next_sibling()) {
+    const char* name = el.name();
+    if (std::strcmp(name, "w:p") == 0) {
+      add_paragraph(parse_paragraph(el, media));
+    } else if (std::strcmp(name, "w:tbl") == 0) {
+      add_table(parse_table(el, media));
+    } else if (std::strcmp(name, "w:sdt") == 0 || std::strcmp(name, "w:sdtContent") == 0 ||
+               std::strcmp(name, "w:ins") == 0 || std::strcmp(name, "w:moveTo") == 0 ||
+               std::strcmp(name, "w:customXml") == 0) {
+      parse_hf_blocks(el, media, add_paragraph, add_table);
+    }
+    // `w:del`/`w:moveFrom` are skipped for the same reason as in the body.
+  }
+}
+
 /// Read `part` and hand over its contents; the part's own relationship part is
 /// parsed first so hyperlinks inside a header/footer resolve.
 template <class AddParagraph, class AddTable>
@@ -2011,14 +2071,7 @@ void parse_hf_xml(ZipReader& zip, const std::string& part, const char* root_name
   pugi::xml_document document;
   load_part(xml, part.c_str(), document);
   pugi::xml_node root = root_of(document, root_name, part.c_str());
-  for (pugi::xml_node el = root.first_child(); el; el = el.next_sibling()) {
-    if (std::strcmp(el.name(), "w:p") == 0) {
-      add_paragraph(parse_paragraph(el, media));
-    } else if (std::strcmp(el.name(), "w:tbl") == 0) {
-      add_table(parse_table(el, media));
-    }
-    // `w:sdt` and the other block-level wrappers are skipped, like in the body.
-  }
+  parse_hf_blocks(root, media, add_paragraph, add_table);
 }
 
 void attach_header_footer_parts(ZipReader& zip, const ParseState& state,
@@ -2131,6 +2184,22 @@ void parse_settings_xml(const std::string& xml, Settings& out) {
       // The writer nests these two inside `<w:compat>`, which is where docx-rs
       // puts them.
       parse_compat_settings(el, out);
+    } else if (std::strcmp(name, "w:footnotePr") == 0) {
+      std::vector<int> ids;
+      for (pugi::xml_node note = el.first_child(); note; note = note.next_sibling()) {
+        if (std::strcmp(note.name(), "w:footnote") == 0) {
+          ids.push_back(attr_int(note, "w:id", 0));
+        }
+      }
+      out.footnote_ids(ids);
+    } else if (std::strcmp(name, "w:endnotePr") == 0) {
+      std::vector<int> ids;
+      for (pugi::xml_node note = el.first_child(); note; note = note.next_sibling()) {
+        if (std::strcmp(note.name(), "w:endnote") == 0) {
+          ids.push_back(attr_int(note, "w:id", 0));
+        }
+      }
+      out.endnote_ids(ids);
     }
   }
 }

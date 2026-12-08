@@ -636,6 +636,23 @@ void TableProperty::build_to(xml::EventWriter& w) const {
   if (position_.has()) {
     position_->build_to(w);
   }
+  if (look_.has()) {
+    // Not modelled by docx-rs; carried so the table keeps its "look" (header
+    // row, banding) across a read/write cycle. Written last, as in the schema.
+    w.start("w:tblLook");
+    if (look_->val.has()) w.attr("w:val", look_->val.get());
+    if (look_->first_row.has()) w.attr("w:firstRow", look_->first_row.get() ? "1" : "0");
+    if (look_->last_row.has()) w.attr("w:lastRow", look_->last_row.get() ? "1" : "0");
+    if (look_->first_column.has()) {
+      w.attr("w:firstColumn", look_->first_column.get() ? "1" : "0");
+    }
+    if (look_->last_column.has()) {
+      w.attr("w:lastColumn", look_->last_column.get() ? "1" : "0");
+    }
+    if (look_->no_h_band.has()) w.attr("w:noHBand", look_->no_h_band.get() ? "1" : "0");
+    if (look_->no_v_band.has()) w.attr("w:noVBand", look_->no_v_band.get() ? "1" : "0");
+    w.end();
+  }
 
   w.end();
 }
@@ -668,6 +685,18 @@ TableRowProperty& TableRowProperty::alignment(AlignmentType type) {
 void TableRowProperty::build_to(xml::EventWriter& w) const {
   w.start("w:trPr");
 
+  // Leading/trailing grid slots the row leaves empty. They precede the other
+  // row properties in the schema.
+  if (grid_before_.has()) {
+    w.start("w:gridBefore");
+    w.attr_uint("w:val", static_cast<unsigned long long>(grid_before_.get()));
+    w.end();
+  }
+  if (grid_after_.has()) {
+    w.start("w:gridAfter");
+    w.attr_uint("w:val", static_cast<unsigned long long>(grid_after_.get()));
+    w.end();
+  }
   if (cant_split_) {
     w.start("w:cantSplit").end();
   }
@@ -765,6 +794,13 @@ void TableCellProperty::build_to(xml::EventWriter& w) const {
   }
   if (margins_.has()) {
     margins_->build_to(w);
+  }
+  // Not modelled by docx-rs; carried for round-trip fidelity.
+  if (no_wrap_) {
+    w.start("w:noWrap").end();
+  }
+  if (fit_text_) {
+    w.start("w:tcFitText").end();
   }
 
   w.end();

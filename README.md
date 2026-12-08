@@ -288,11 +288,30 @@ ctest --test-dir build -V
 `tests/` is doctest-based, one file per module (`run_test.cpp`,
 `paragraph_test.cpp`, `table_test.cpp`, `styles_test.cpp`, `numbering_test.cpp`,
 `package_parts_test.cpp`, `drawing_test.cpp`, `docx_test.cpp`,
-`reader_test.cpp`). The suite covers ~240 cases / ~500 assertions; the writer
+`reader_test.cpp`). The suite covers ~250 cases / ~520 assertions; the writer
 tests assert the same literal XML strings as the upstream Rust tests, and the
 reader tests are round trips through the package.
 
 CI runs the build and the suite on Linux (gcc and clang), macOS (clang) and Windows (MSVC), generates the example documents and validates them with python-docx, and builds the Rust reference benchmark — see [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+
+### Content fidelity
+
+Byte-stability (read, write, read again) proves the reader is idempotent; it does
+not prove that a save keeps what was in the document. `tools/fixture_audit.py`
+measures the other thing: it runs `docx_roundtrip` over every fixture and checks
+that each feature marker (tables, images, fields, revisions, …) is still present
+in the rebuilt package.
+
+```bash
+cmake --build build --target docx_roundtrip
+python3 tools/fixture_audit.py --fixtures third_party/docx-rs/fixtures \
+    --roundtrip build/tools/docx_roundtrip
+```
+
+Losses are compared against [`tools/fixture_baseline.json`](tools/fixture_baseline.json),
+which records the ones the roadmap has not fixed yet together with the reason for
+each; a new loss fails CI. Lowering a number there is how a fidelity fix is
+demonstrated.
 
 The reader was additionally exercised against the 71 `.docx` fixtures that ship
 with docx-rs: 68 rebuild byte-stably across two round trips, and the 3 that are
@@ -334,11 +353,13 @@ is read onto the paragraph, `word/settings.xml`, `docProps/core.xml` and
 attributes are re-escaped so a round trip cannot produce malformed XML.
 
 What is still dropped or canonicalised: tables inside `comments.xml` /
-`footnotes.xml`, and properties whose model has no field (`tblLook`,
-`gridBefore`/`gridAfter`, `noWrap`, `tcFitText`, and similar). Child and
-attribute order is re-emitted canonically, and a false toggle such as
+`footnotes.xml`, and properties whose model has no field (`tblCaption`,
+`tblDescription`, `tblOverlap`, `hideMark`, and similar). Child and attribute
+order is re-emitted canonically, and a false toggle such as
 `<w:cantSplit w:val="0"/>` is dropped rather than preserved. Tables written by
-this library round-trip byte-identically.
+this library round-trip byte-identically, including `tblLook`, `gridBefore`/
+`gridAfter` and cell `noWrap`/`tcFitText`, which are carried as pass-through
+fields.
 
 Two model differences worth knowing, both a consequence of the frozen header
 shapes rather than of the XML: `Pic::name()`/`description()` are carried but not

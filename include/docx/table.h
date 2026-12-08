@@ -295,6 +295,20 @@ class TablePositionProperty {
 /// borders, margins, indent, layout, position. Style comes first on purpose
 /// (docx-rs comment: anything before the style may be ignored by Word), and
 /// width/justification/borders are always written, the rest only when set.
+/// `<w:tblLook>` — the table "look" flags (header row, banding, ...).
+///
+/// docx-rs does not model this element; it is carried so that reading and
+/// re-writing a document does not silently change how a table is formatted.
+struct TableLook {
+  Maybe<std::string> val;  // hex mask, e.g. "04A0"
+  Maybe<bool> first_row;
+  Maybe<bool> last_row;
+  Maybe<bool> first_column;
+  Maybe<bool> last_column;
+  Maybe<bool> no_h_band;
+  Maybe<bool> no_v_band;
+};
+
 class TableProperty {
  public:
   TableProperty() = default;
@@ -314,6 +328,11 @@ class TableProperty {
   /// `TableProperty::indent(v)` in docx-rs.
   TableProperty& indent(std::int32_t w, WidthType type = WidthType::Dxa);
   TableProperty& position(const TablePositionProperty& p);
+  /// `<w:tblLook … />`, written last.
+  TableProperty& look(const TableLook& value) {
+    look_ = value;
+    return *this;
+  }
 
   const TableWidth& width() const { return width_; }
   const TableBorders& borders() const { return borders_; }
@@ -321,6 +340,7 @@ class TableProperty {
   const Maybe<TableIndent>& indent() const { return indent_; }
   const Maybe<std::string>& style() const { return style_; }
   const Maybe<TableLayoutType>& layout() const { return layout_; }
+  const Maybe<TableLook>& look() const { return look_; }
 
   void build_to(xml::EventWriter& w) const;
 
@@ -333,6 +353,7 @@ class TableProperty {
   Maybe<std::string> style_;
   Maybe<TableLayoutType> layout_;
   Maybe<TablePositionProperty> position_;
+  Maybe<TableLook> look_;
 };
 
 // ---------------------------------------------------------------------------
@@ -353,14 +374,28 @@ class TableRowProperty {
   TableRowProperty& height(std::size_t val, HeightRule rule);
   TableRowProperty& table_header();
   TableRowProperty& alignment(AlignmentType type);
+  /// `<w:gridBefore w:val="…" />` — leading grid slots the row does not occupy.
+  TableRowProperty& grid_before(std::size_t v) {
+    grid_before_ = v;
+    return *this;
+  }
+  /// `<w:gridAfter w:val="…" />` — trailing grid slots the row does not occupy.
+  TableRowProperty& grid_after(std::size_t v) {
+    grid_after_ = v;
+    return *this;
+  }
 
   const Maybe<std::size_t>& height() const { return row_height_; }
   const Maybe<HeightRule>& height_rule() const { return height_rule_; }
   const Maybe<AlignmentType>& alignment() const { return alignment_; }
+  const Maybe<std::size_t>& grid_before() const { return grid_before_; }
+  const Maybe<std::size_t>& grid_after() const { return grid_after_; }
 
   void build_to(xml::EventWriter& w) const;
 
  private:
+  Maybe<std::size_t> grid_before_;
+  Maybe<std::size_t> grid_after_;
   Maybe<std::size_t> row_height_;
   Maybe<HeightRule> height_rule_;
   bool cant_split_ = false;
@@ -389,6 +424,16 @@ class TableCellProperty {
   TableCellProperty& vertical_align(VAlignType type);
   TableCellProperty& text_direction(TextDirectionType type);
   TableCellProperty& shading(const Shading& s);
+  /// `<w:noWrap />` — cell content is not wrapped.
+  TableCellProperty& no_wrap() {
+    no_wrap_ = true;
+    return *this;
+  }
+  /// `<w:tcFitText />` — fit the text rather than the cell width.
+  TableCellProperty& fit_text() {
+    fit_text_ = true;
+    return *this;
+  }
 
   const Maybe<TableCellWidth>& width() const { return width_; }
   const Maybe<TableCellBorders>& borders() const { return borders_; }
@@ -397,6 +442,8 @@ class TableCellProperty {
   const Maybe<VMergeType>& vertical_merge() const { return vertical_merge_; }
   const Maybe<VAlignType>& vertical_align() const { return vertical_align_; }
   const Maybe<Shading>& shading() const { return shading_; }
+  bool no_wrap() const { return no_wrap_; }
+  bool fit_text() const { return fit_text_; }
 
   void build_to(xml::EventWriter& w) const;
 
@@ -409,6 +456,8 @@ class TableCellProperty {
   Maybe<TextDirectionType> text_direction_;
   Maybe<Shading> shading_;
   Maybe<CellMargins> margins_;
+  bool no_wrap_ = false;
+  bool fit_text_ = false;
 };
 
 // ---------------------------------------------------------------------------

@@ -841,3 +841,55 @@ TEST_CASE("table::is a copyable, movable value type") {
   CHECK(build(tables[0]) == expected);
   CHECK(build(tables[1]) == expected);
 }
+
+// ---------------------------------------------------------------------------
+// Round-trip fidelity additions (not modelled by docx-rs)
+// ---------------------------------------------------------------------------
+
+TEST_CASE("table_row_property: gridBefore and gridAfter precede the other row properties") {
+  docx::TableRowProperty property;
+  property.grid_before(1).grid_after(2).cant_split().height(400, docx::HeightRule::Exact);
+
+  const std::string expected =
+      "<w:trPr><w:gridBefore w:val=\"1\" /><w:gridAfter w:val=\"2\" /><w:cantSplit />"
+      "<w:trHeight w:val=\"400\" w:hRule=\"exact\" /></w:trPr>";
+  CHECK(build(property) == expected);
+}
+
+TEST_CASE("table_cell_property: noWrap and tcFitText are emitted when set") {
+  docx::TableCellProperty property;
+  property.no_wrap().fit_text();
+
+  const std::string simple = "<w:tcPr><w:noWrap /><w:tcFitText /></w:tcPr>";
+  CHECK(build(property) == simple);
+}
+
+TEST_CASE("table_property: tblLook is written last with its flags") {
+  docx::TableLook look;
+  look.val = std::string("04A0");
+  look.first_row = true;
+  look.last_row = false;
+  look.first_column = true;
+  look.last_column = false;
+  look.no_h_band = false;
+  look.no_v_band = true;
+
+  docx::TableProperty property;
+  property.look(look);
+
+  const std::string xml = build(property);
+  CHECK(xml.find("<w:tblLook w:val=\"04A0\" w:firstRow=\"1\" w:lastRow=\"0\" "
+                 "w:firstColumn=\"1\" w:lastColumn=\"0\" w:noHBand=\"0\" "
+                 "w:noVBand=\"1\" />") != std::string::npos);
+  // tblLook is the last child of tblPr.
+  CHECK(xml.rfind("<w:tblLook") > xml.find("<w:jc"));
+  const std::string tail = xml.substr(xml.size() - 10);
+  CHECK(tail == "</w:tblPr>");
+}
+
+TEST_CASE("table_property: an unset tblLook adds no bytes") {
+  docx::TableProperty with_look;
+  docx::TableProperty without_look;
+  CHECK(build(with_look) == build(without_look));
+  CHECK(build(without_look).find("<w:tblLook") == std::string::npos);
+}

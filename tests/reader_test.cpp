@@ -734,6 +734,53 @@ TEST_CASE("reader: a docVar value with quotes is re-escaped, not emitted raw") {
   CHECK(!contains(rebuilt, "{\"id\""));
 }
 
+TEST_CASE("reader: table look, grid slots and cell noWrap survive a round trip") {
+  docx::Table table;
+  docx::TableLook look;
+  look.val = std::string("04A0");
+  look.first_row = true;
+  look.no_v_band = true;
+  table.property().look(look);
+
+  docx::TableRow row;
+  row.property().grid_after(1);
+  docx::TableCell cell;
+  cell.property().no_wrap();
+  cell.add_paragraph(docx::Paragraph().add_run(docx::Run().add_text("cell")));
+  row.add_cell(cell);
+  table.add_row(row);
+
+  docx::Docx builder;
+  builder.add_table(table);
+
+  docx::Docx round = docx::read_docx(to_bytes(builder.pack_to_string()));
+  const std::string rebuilt = round.build().document;
+
+  CHECK(contains(rebuilt, "<w:tblLook w:val=\"04A0\""));
+  CHECK(contains(rebuilt, "w:firstRow=\"1\""));
+  CHECK(contains(rebuilt, "w:noVBand=\"1\""));
+  CHECK(contains(rebuilt, "<w:gridAfter w:val=\"1\" />"));
+  CHECK(contains(rebuilt, "<w:noWrap />"));
+}
+
+TEST_CASE("reader: footnote and endnote separator ids survive a round trip") {
+  docx::Settings settings;
+  settings.footnote_ids(std::vector<int>{-1, 0});
+  settings.endnote_ids(std::vector<int>{-1, 0});
+
+  docx::Docx builder;
+  builder.add_paragraph(docx::Paragraph().add_run(docx::Run().add_text("body")));
+  builder.settings(settings);
+
+  docx::Docx round = docx::read_docx(to_bytes(builder.pack_to_string()));
+  const std::string rebuilt = round.build().settings;
+
+  CHECK(contains(rebuilt, "<w:footnotePr><w:footnote w:id=\"-1\" /><w:footnote w:id=\"0\" />"
+                          "</w:footnotePr>"));
+  CHECK(contains(rebuilt, "<w:endnotePr><w:endnote w:id=\"-1\" /><w:endnote w:id=\"0\" />"
+                          "</w:endnotePr>"));
+}
+
 TEST_CASE("reader: rejects a package without word/document.xml") {
   docx::ZipWriter zip = docx::ZipWriter::create_memory();
   zip.add_file("hello.txt", "not a docx");

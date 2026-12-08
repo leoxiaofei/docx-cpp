@@ -160,6 +160,13 @@ class Settings : public BuildXML {
   /// `<w:characterSpacingControl w:val="..." />`
   Settings& character_spacing_control(CharacterSpacingValues value);
 
+  /// `<w:footnotePr><w:footnote w:id="..." />…</w:footnotePr>` — the footnote
+  /// separator/continuation ids (`-1` and `0` in a Word document). docx-rs does
+  /// not model this element; it is carried for round-trip fidelity.
+  Settings& footnote_ids(std::vector<int> ids);
+  /// Same for `<w:endnotePr>`.
+  Settings& endnote_ids(std::vector<int> ids);
+
   void build_to(xml::EventWriter& writer) const override;
 
  private:
@@ -167,6 +174,10 @@ class Settings : public BuildXML {
   Maybe<std::string> doc_id_;
   std::vector<std::pair<std::string, std::string>> doc_vars_;  // (name, value)
   Maybe<CharacterSpacingValues> character_spacing_control_;
+  std::vector<int> footnote_ids_;
+  bool has_footnote_pr_ = false;
+  std::vector<int> endnote_ids_;
+  bool has_endnote_pr_ = false;
   bool even_and_odd_headers_ = false;
   bool adjust_line_height_in_table_ = false;
 };
