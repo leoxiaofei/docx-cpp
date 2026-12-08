@@ -55,6 +55,7 @@ MARKERS = [
     ("embedded object", r"<w:object[ >]"),
     ("alternate content", r"<mc:AlternateContent"),
     ("comment", r"<w:comment[ >]"),
+    ("modern comments", r"<w15:commentEx"),
     ("footnote", r"<w:footnote[ >]"),
     ("hyperlink", r"<w:hyperlink[ >]"),
     ("bullet numbering", r"<w:numPr"),

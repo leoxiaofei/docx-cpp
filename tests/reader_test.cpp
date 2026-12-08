@@ -985,6 +985,49 @@ TEST_CASE("reader: an AlternateContent choice is read and the fallback skipped")
   CHECK(!contains(rebuilt, "legacy"));
 }
 
+TEST_CASE("reader: commentsExtended survives a round trip") {
+  docx::CommentsExtended extended;
+  extended.add(docx::CommentEx("00000064"));
+  extended.add(docx::CommentEx("00000066", true).parent_para_id("00000064"));
+
+  docx::Docx builder;
+  builder.add_paragraph(docx::Paragraph().add_run(docx::Run().add_text("body")));
+  builder.comments_extended(extended);
+
+  docx::Docx round = docx::read_docx(to_bytes(builder.pack_to_string()));
+  const docx::XMLDocx xml = round.build();
+
+  CHECK(contains(xml.comments_extended, "w15:paraId=\"00000064\""));
+  CHECK(contains(xml.comments_extended, "w15:paraId=\"00000066\""));
+  CHECK(contains(xml.comments_extended, "w15:paraIdParent=\"00000064\""));
+  CHECK(contains(xml.comments_extended, "w15:done=\"1\""));
+}
+
+TEST_CASE("reader: an unmodelled part (a chart) survives a round trip") {
+  docx::XMLDocx::ExtraPart chart;
+  chart.name = "word/charts/chart1.xml";
+  chart.content = "<c:chartSpace xmlns:c=\"chart\"/>";
+  chart.rel_id = "rIdChart1";
+  chart.rel_type = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart";
+  chart.rel_target = "charts/chart1.xml";
+  chart.content_type = "application/vnd.openxmlformats-officedocument.drawingml.chart+xml";
+
+  docx::Docx builder;
+  builder.add_paragraph(docx::Paragraph().add_run(docx::Run().add_text("with a chart")));
+  builder.extra_parts(std::vector<docx::XMLDocx::ExtraPart>(1, chart));
+
+  docx::Docx round = docx::read_docx(to_bytes(builder.pack_to_string()));
+  const docx::XMLDocx xml = round.build();
+
+  REQUIRE(xml.extra_parts.size() == 1);
+  CHECK(xml.extra_parts[0].name == "word/charts/chart1.xml");
+  CHECK(xml.extra_parts[0].rel_id == "rIdChart1");
+  CHECK(contains(xml.document_rels, "charts/chart1.xml"));
+  CHECK(contains(xml.content_type, "/word/charts/chart1.xml"));
+  // The payload is carried byte for byte.
+  CHECK(xml.extra_parts[0].content == "<c:chartSpace xmlns:c=\"chart\"/>");
+}
+
 TEST_CASE("reader: rejects a package without word/document.xml") {
   docx::ZipWriter zip = docx::ZipWriter::create_memory();
   zip.add_file("hello.txt", "not a docx");

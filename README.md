@@ -339,7 +339,8 @@ document properties.
 **Reading** — the same set, plus the package relationships needed to reconnect
 hyperlinks and images.
 
-Not ported yet: custom XML items, charts, the `commentsExtended` part, content
+Not ported yet: custom XML items, charts (the *part* is carried through unchanged - see
+below - but the chart model itself is not read), content
 controls inside a header or footer (the `Header`/`Footer` model holds paragraphs
 and tables, so the control shell has no slot there even though its content is
 kept), and revision markers that sit on paragraph properties rather than on
@@ -351,6 +352,10 @@ DrawingML text box or shape is captured verbatim and re-emitted unchanged, a VML
 `v:imagedata` becomes a normal picture so the image and its media part survive,
 and `mc:AlternateContent` is read from its `mc:Choice` branch - the `mc:Fallback`
 is the same content in legacy form, so reading both would draw everything twice.
+Parts this library does not model - `word/charts/`, `word/embeddings/`,
+`word/diagrams/` - are carried through byte for byte together with the
+relationship that points at them, so a chart or an embedded object still opens
+(only its geometry is unreadable to this model).
 
 On the reading side specifically, tables are reconstructed from `tblPr` /
 `trPr` / `tcPr` (style, width, alignment, layout, borders, margins, indent,

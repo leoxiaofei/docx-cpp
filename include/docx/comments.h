@@ -55,6 +55,49 @@ class Comments : public BuildXML {
   std::vector<Comment> comments_;
 };
 
+/// `<w15:commentEx w15:paraId="…" w15:done="0" [w15:paraIdParent="…"] />`
+///
+/// The "modern comments" side table: it links a comment to the paragraph that
+/// carries it, records whether the thread is resolved (`w15:done`) and, for a
+/// reply, points at the parent comment. Without this part Word re-reads a reply
+/// as a separate top-level comment.
+class CommentEx {
+ public:
+  explicit CommentEx(std::string para_id, bool done = false)
+      : para_id_(std::move(para_id)), done_(done) {}
+
+  CommentEx& parent_para_id(std::string value) {
+    parent_para_id_ = std::move(value);
+    return *this;
+  }
+
+  const std::string& para_id() const { return para_id_; }
+  bool done() const { return done_; }
+  const Maybe<std::string>& parent_para_id() const { return parent_para_id_; }
+
+  void build_to(xml::EventWriter& w) const;
+
+ private:
+  std::string para_id_;
+  bool done_ = false;
+  Maybe<std::string> parent_para_id_;
+};
+
+/// `word/commentsExtended.xml`
+class CommentsExtended : public BuildXML {
+ public:
+  CommentsExtended& add(const CommentEx& entry) {
+    entries_.push_back(entry);
+    return *this;
+  }
+
+  std::size_t size() const { return entries_.size(); }
+
+  void build_to(xml::EventWriter& w) const override;
+
+ private:
+  std::vector<CommentEx> entries_;
+};
 /// `<w:commentRangeStart w:id="…" />`
 class CommentRangeStart {
  public:

@@ -58,6 +58,7 @@ const char* const kDocumentRelsPart = "word/_rels/document.xml.rels";
 const char* const kStylesPart = "word/styles.xml";
 const char* const kNumberingPart = "word/numbering.xml";
 const char* const kCommentsPart = "word/comments.xml";
+const char* const kCommentsExtendedPart = "word/commentsExtended.xml";
 const char* const kFootnotesPart = "word/footnotes.xml";
 
 // ---------------------------------------------------------------------------
@@ -2319,6 +2320,88 @@ void collect_paragraph_text(pugi::xml_node node, std::string& out) {
   }
 }
 
+/// Parts under `word/charts/`, `word/embeddings/` and `word/diagrams/` are not
+/// modelled. They are carried through unchanged, together with the relationship
+/// the document uses to reach them, so a chart or an embedded object survives a
+/// save instead of turning into a dangling reference.
+/// Last path component of a part name or relationship target.
+std::string file_name_of(const std::string& path) {
+  const std::size_t slash = path.find_last_of('/');
+  return slash == std::string::npos ? path : path.substr(slash + 1);
+}
+
+bool ends_with(const std::string& value, const char* suffix) {
+  const std::size_t length = std::strlen(suffix);
+  return value.size() >= length &&
+         value.compare(value.size() - length, length, suffix) == 0;
+}
+
+std::string extra_part_content_type(const std::string& name) {
+  if (name.compare(0, 12, "word/charts/") == 0 && ends_with(name, ".xml")) {
+    return "application/vnd.openxmlformats-officedocument.drawingml.chart+xml";
+  }
+  if (ends_with(name, ".xlsx")) {
+    return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+  }
+  if (ends_with(name, ".docx")) {
+    return "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+  }
+  return "application/octet-stream";
+}
+
+std::vector<XMLDocx::ExtraPart> collect_extra_parts(ZipReader& zip,
+                                                    const RelationshipMap& document_rels) {
+  std::vector<XMLDocx::ExtraPart> parts;
+  const std::vector<std::string> names = zip.names();
+  for (std::size_t i = 0; i < names.size(); ++i) {
+    const std::string& name = names[i];
+    const bool known_prefix = name.compare(0, 12, "word/charts/") == 0 ||
+                              name.compare(0, 15, "word/embeddings/") == 0 ||
+                              name.compare(0, 14, "word/diagrams/") == 0;
+    if (!known_prefix || ends_with(name, ".rels")) {
+      continue;
+    }
+    XMLDocx::ExtraPart part;
+    part.name = name;
+    part.content = zip.read(name);
+    part.content_type = extra_part_content_type(name);
+    const std::string file = file_name_of(name);
+    const std::vector<Relationship>& relationships = document_rels.entries();
+    for (std::size_t r = 0; r < relationships.size(); ++r) {
+      if (file_name_of(relationships[r].target) == file) {
+        part.rel_id = relationships[r].id;
+        part.rel_type = relationships[r].type;
+        part.rel_target = relationships[r].target;
+        break;
+      }
+    }
+    parts.push_back(part);
+  }
+  return parts;
+}
+/// `word/commentsExtended.xml` — the modern-comments side table.
+CommentsExtended parse_comments_extended_xml(const std::string& xml) {
+  pugi::xml_document document;
+  load_part(xml, kCommentsExtendedPart, document);
+  pugi::xml_node root = root_of(document, "w15:commentsEx", kCommentsExtendedPart);
+
+  CommentsExtended extended;
+  for (pugi::xml_node el = root.first_child(); el; el = el.next_sibling()) {
+    if (std::strcmp(el.name(), "w15:commentEx") != 0) {
+      continue;
+    }
+    const char* para_id = attr(el, "w15:paraId");
+    if (para_id == nullptr) {
+      continue;
+    }
+    CommentEx entry(para_id, toggle_value_from(attr(el, "w15:done")));
+    if (const char* parent = attr(el, "w15:paraIdParent")) {
+      entry.parent_para_id(parent);
+    }
+    extended.add(entry);
+  }
+  return extended;
+}
 Comments parse_comments_xml(const std::string& xml, const MediaResolver& media) {
   pugi::xml_document document;
   load_part(xml, kCommentsPart, document);
@@ -2742,6 +2825,10 @@ Docx parse_package(ZipReader& zip) {
   }
   if (zip.has(kCommentsPart)) {
     builder.comments(parse_comments_xml(read_part(zip, kCommentsPart), media));
+  }
+  builder.extra_parts(collect_extra_parts(zip, state.document_rels));
+  if (zip.has(kCommentsExtendedPart)) {
+    builder.comments_extended(parse_comments_extended_xml(read_part(zip, kCommentsExtendedPart)));
   }
   if (zip.has(kFootnotesPart)) {
     builder.footnotes(parse_footnotes_xml(read_part(zip, kFootnotesPart), media));

@@ -326,3 +326,49 @@ TEST_CASE("docx: a content control wraps its content in sdtPr and sdtContent") {
   CHECK(contains(xml.document, ">value<"));
   CHECK(contains(xml.document, "</w:sdtContent></w:sdt>"));
 }
+
+TEST_CASE("docx: commentsExtended is written only when it has entries") {
+  docx::Docx plain;
+  plain.add_paragraph(docx::Paragraph().add_run(docx::Run().add_text("no comments")));
+  const docx::XMLDocx without = plain.build();
+  CHECK(without.comments_extended.empty());
+  CHECK(!contains(without.document_rels, "commentsExtended"));
+  CHECK(!contains(without.content_type, "commentsExtended"));
+
+  docx::CommentsExtended extended;
+  extended.add(docx::CommentEx("00000064"));
+  extended.add(docx::CommentEx("00000066").parent_para_id("00000064"));
+
+  docx::Docx builder;
+  builder.add_paragraph(docx::Paragraph().add_run(docx::Run().add_text("with comments")));
+  builder.comments_extended(extended);
+
+  const docx::XMLDocx xml = builder.build();
+  CHECK(contains(xml.comments_extended, "<w15:commentsEx "));
+  CHECK(contains(xml.comments_extended, "<w15:commentEx w15:paraId=\"00000064\" w15:done=\"0\" />"));
+  CHECK(contains(xml.comments_extended,
+                 "w15:paraId=\"00000066\" w15:paraIdParent=\"00000064\" w15:done=\"0\" />"));
+  CHECK(contains(xml.document_rels, "commentsExtended.xml"));
+  CHECK(contains(xml.content_type, "/word/commentsExtended.xml"));
+}
+
+TEST_CASE("docx: an unmodelled part keeps its relationship and content type") {
+  docx::XMLDocx::ExtraPart chart;
+  chart.name = "word/charts/chart1.xml";
+  chart.content = "<c:chartSpace xmlns:c=\"chart\"/>";
+  chart.rel_id = "rIdChart1";
+  chart.rel_type = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart";
+  chart.rel_target = "charts/chart1.xml";
+  chart.content_type = "application/vnd.openxmlformats-officedocument.drawingml.chart+xml";
+
+  docx::Docx builder;
+  builder.add_paragraph(docx::Paragraph().add_run(docx::Run().add_text("with a chart")));
+  builder.extra_parts(std::vector<docx::XMLDocx::ExtraPart>(1, chart));
+
+  const docx::XMLDocx xml = builder.build();
+  CHECK(contains(xml.document_rels, "rIdChart1"));
+  CHECK(contains(xml.document_rels, "charts/chart1.xml"));
+  CHECK(contains(xml.content_type, "/word/charts/chart1.xml"));
+  REQUIRE(xml.extra_parts.size() == 1);
+  CHECK(xml.extra_parts[0].name == "word/charts/chart1.xml");
+}

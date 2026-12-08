@@ -37,10 +37,26 @@ class XMLDocx {
   std::string custom;
   std::string document_rels;
   std::string comments;
+  /// Empty when the document has no `word/commentsExtended.xml`.
+  std::string comments_extended;
   std::string footnotes;
 
   /// `word/media/<name>` entries: (file name, raw bytes).
   std::vector<std::pair<std::string, std::string> > media;
+
+  /// Parts this library does not model (charts, embedded objects, diagrams),
+  /// carried through unchanged so a document that contains one still opens with
+  /// it. `rel_id` is the relationship id `document.xml` refers to; a part with an
+  /// empty `rel_id` is emitted without a relationship.
+  struct ExtraPart {
+    std::string name;          // "word/charts/chart1.xml"
+    std::string content;       // raw bytes
+    std::string rel_id;        // "rId7", may be empty
+    std::string rel_type;      // relationship type URI
+    std::string rel_target;    // "charts/chart1.xml"
+    std::string content_type;  // Content_Types override value
+  };
+  std::vector<ExtraPart> extra_parts;
 
   /// Header/footer parts, in part order (header1.xml, header2.xml, …).
   std::vector<std::string> headers;
@@ -140,6 +156,17 @@ class Docx {
     comments_ = c;
     return *this;
   }
+  /// `word/commentsExtended.xml` — the modern-comments side table.
+  Docx& comments_extended(const CommentsExtended& value) {
+    comments_extended_ = value;
+    return *this;
+  }
+  /// Parts carried through unchanged (charts, embedded objects, diagrams).
+  Docx& extra_parts(std::vector<XMLDocx::ExtraPart> parts) {
+    extra_parts_ = std::move(parts);
+    return *this;
+  }
+  const std::vector<XMLDocx::ExtraPart>& extra_parts() const { return extra_parts_; }
   Docx& add_comment(const Comment& c) {
     comments_.add_comment(c);
     return *this;
@@ -205,6 +232,8 @@ class Docx {
   Numberings numberings_;
   Settings settings_;
   Comments comments_;
+  CommentsExtended comments_extended_;
+  std::vector<XMLDocx::ExtraPart> extra_parts_;
   Footnotes footnotes_;
   CoreProps core_props_;
   DocPropsCustom custom_props_;

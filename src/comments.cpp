@@ -25,6 +25,25 @@ void Comment::build_to(xml::EventWriter& w) const {
   w.end();
 }
 
+void CommentEx::build_to(xml::EventWriter& w) const {
+  w.start("w15:commentEx");
+  w.attr("w15:paraId", para_id_);
+  if (parent_para_id_.has()) {
+    w.attr("w15:paraIdParent", parent_para_id_.get());
+  }
+  w.attr("w15:done", done_ ? "1" : "0");
+  w.end();
+}
+
+void CommentsExtended::build_to(xml::EventWriter& w) const {
+  w.declaration(true);
+  w.start("w15:commentsEx");
+  w.attr("xmlns:w15", "http://schemas.microsoft.com/office/word/2010/wordml");
+  for (std::size_t i = 0; i < entries_.size(); ++i) {
+    entries_[i].build_to(w);
+  }
+  w.end();
+}
 void Comments::build_to(xml::EventWriter& w) const {
   // Namespace set copied verbatim from docx-rs xml_builder/comments.rs.
   w.declaration(true);

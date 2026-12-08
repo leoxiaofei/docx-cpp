@@ -125,6 +125,22 @@ jobs:
           --roundtrip build/tools/docx_roundtrip
 
   # ---------------------------------------------------------------------------
+  # Address + UB sanitizers over the whole suite and every fixture. This is the
+  # check that catches the class of bug the tests cannot: a use-after-free or a
+  # signed overflow on a document shape nobody wrote a test for.
+  # ---------------------------------------------------------------------------
+  sanitizers:
+    name: linux / address + UB sanitizers
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Build and run under ASan and UBSan
+        run: bash tools/run_sanitizers.sh "$PWD"
+
+  # ---------------------------------------------------------------------------
   # The Rust reference must still build, because the benchmark comparison and
   # the "output parity" claim both depend on it.
   # ---------------------------------------------------------------------------

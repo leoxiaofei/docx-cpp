@@ -34,6 +34,10 @@ const char* const kContentTypeApp =
     "application/vnd.openxmlformats-officedocument.extended-properties+xml";
 const char* const kContentTypeCustom =
     "application/vnd.openxmlformats-officedocument.custom-properties+xml";
+const char* const kRelTypeCommentsExtended =
+    "http://schemas.microsoft.com/office/2011/relationships/commentsExtended";
+const char* const kContentTypeCommentsExtended =
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.commentsExtended+xml";
 const char* const kContentTypeComments =
     "application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml";
 const char* const kContentTypeFootnotes =
@@ -133,7 +137,14 @@ void XMLDocx::pack_to(ZipWriter& zip) const {
   zip.add_file("word/fontTable.xml", font_table);
   zip.add_file("word/numbering.xml", numberings);
   zip.add_file("word/comments.xml", comments);
+  if (!comments_extended.empty()) {
+    zip.add_file("word/commentsExtended.xml", comments_extended);
+  }
   zip.add_file("word/footnotes.xml", footnotes);
+
+  for (std::size_t i = 0; i < extra_parts.size(); ++i) {
+    zip.add_file(extra_parts[i].name, extra_parts[i].content);
+  }
 
   if (!media.empty()) {
     zip.add_dir("word/media/");
@@ -343,6 +354,22 @@ XMLDocx Docx::build() {
   document_rels.add_relationship(Relationship(alloc_rel_id(),
                                               std::string(kRelTypeBase) + "footnotes",
                                               "footnotes.xml"));
+  // Only written when the document actually has the part: docx-rs never emits
+  // it, so adding it unconditionally would change every existing package.
+  const bool has_comments_extended = comments_extended_.size() > 0;
+  if (has_comments_extended) {
+    document_rels.add_relationship(
+        Relationship(alloc_rel_id(), kRelTypeCommentsExtended, "commentsExtended.xml"));
+  }
+
+  // Parts we do not model keep the relationship id the document already uses.
+  for (std::size_t i = 0; i < extra_parts_.size(); ++i) {
+    const XMLDocx::ExtraPart& part = extra_parts_[i];
+    if (!part.rel_id.empty()) {
+      document_rels.add_relationship(
+          Relationship(part.rel_id, part.rel_type, part.rel_target));
+    }
+  }
 
   // Body pictures: named imageN.png in document order and registered under the
   // relationship id the drawing already references.
@@ -377,6 +404,9 @@ XMLDocx Docx::build() {
   content_types.add_override("/word/styles.xml", kContentTypeStyles);
   content_types.add_override("/word/settings.xml", kContentTypeSettings);
   content_types.add_override("/word/comments.xml", kContentTypeComments);
+  if (has_comments_extended) {
+    content_types.add_override("/word/commentsExtended.xml", kContentTypeCommentsExtended);
+  }
   content_types.add_override("/word/footnotes.xml", kContentTypeFootnotes);
   content_types.add_override("/word/numbering.xml", kContentTypeNumbering);
   content_types.add_override("/word/fontTable.xml", kContentTypeFontTable);
@@ -389,6 +419,10 @@ XMLDocx Docx::build() {
   for (std::size_t i = 0; i < footers_.size(); ++i) {
     content_types.add_override("/word/footer" + number_suffix(i) + ".xml", kContentTypeFooter);
   }
+  // Parts carried through unchanged keep an explicit content type.
+  for (std::size_t i = 0; i < extra_parts_.size(); ++i) {
+    content_types.add_override("/" + extra_parts_[i].name, extra_parts_[i].content_type);
+  }
 
   // --- parts ---------------------------------------------------------------
   out.document = document_.build();
@@ -397,7 +431,11 @@ XMLDocx Docx::build() {
   out.numberings = numberings_.build();
   out.font_table = build_font_table();
   out.comments = comments_.build();
+  if (has_comments_extended) {
+    out.comments_extended = comments_extended_.build();
+  }
   out.footnotes = footnotes_.build();
+  out.extra_parts = extra_parts_;
   out.content_type = content_types.build();
   out.rels = package_rels.build();
   out.document_rels = document_rels.build();
