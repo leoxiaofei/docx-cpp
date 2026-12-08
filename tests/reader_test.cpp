@@ -1086,3 +1086,16 @@ TEST_CASE("reader: the path overload reads what pack wrote") {
   CHECK_THROWS_AS(docx::read_docx(std::string("reader_missing_test.docx")),
                   docx::ReadDocxError);
 }
+
+TEST_CASE("reader: archive entry names longer than 511 bytes survive") {
+  docx::ZipWriter writer = docx::ZipWriter::create_memory();
+  const std::string long_name(600, 'a');
+  writer.add_file(long_name, "payload");
+  writer.finish();
+
+  docx::ZipReader reader(to_bytes(writer.take_buffer()));
+  const std::vector<std::string> names = reader.names();
+  REQUIRE(names.size() == 1);
+  CHECK(names[0] == long_name);
+  CHECK(reader.read(long_name) == "payload");
+}

@@ -124,6 +124,17 @@ EventWriter& EventWriter::end() {
   return *this;
 }
 
+std::string EventWriter::next_para_id() {
+  std::uint32_t value = assign_para_ids_ ? next_para_id_++ : 0x12345678u;
+  static const char kHex[] = "0123456789abcdef";
+  char buffer[8];
+  for (int i = 7; i >= 0; --i) {
+    buffer[i] = kHex[value & 0xF];
+    value >>= 4;
+  }
+  return std::string(buffer, sizeof(buffer));
+}
+
 EventWriter& EventWriter::declaration() {
   out_.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
   return *this;

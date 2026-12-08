@@ -4,6 +4,7 @@
 // br,tab,run_style,underline,highlight,color,sz,...}.rs`.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -153,7 +154,9 @@ class Shading {
  public:
   Shading() = default;
   Shading(std::string val, std::string color, std::string fill)
-      : val_(std::move(val)), color_(std::move(color)), fill_(std::move(fill)) {}
+      : val_(escape_owned(std::move(val))),
+        color_(escape_owned(std::move(color))),
+        fill_(escape_owned(std::move(fill))) {}
 
   void build_to(xml::EventWriter& w) const;
 
@@ -346,6 +349,12 @@ inline std::string strip_newlines(const std::string& text) {
   return out;
 }
 
+/// Rvalue overload: remove the newlines in place, avoiding a second copy.
+inline std::string strip_newlines(std::string&& text) {
+  text.erase(std::remove(text.begin(), text.end(), '\n'), text.end());
+  return std::move(text);
+}
+
 /// `<w:r>` — a run of text with shared formatting.
 class Run {
  public:
@@ -362,7 +371,7 @@ class Run {
     return *this;
   }
   Run& add_text(std::string&& text) {
-    children_.push_back(RunChild::make_text(Text(std::move(text))));
+    children_.push_back(RunChild::make_text(Text(strip_newlines(std::move(text)))));
     return *this;
   }
   Run& add_text(Text text) {

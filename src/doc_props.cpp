@@ -37,7 +37,7 @@ void write_text_element(xml::EventWriter& writer, const char* element,
 void write_w3cdtf_element(xml::EventWriter& writer, const char* element,
                           const std::string& value) {
   writer.start(element).attr("xsi:type", "dcterms:W3CDTF");
-  writer.text(value);
+  writer.text(escape_owned(value));
   writer.end();
 }
 

@@ -51,13 +51,11 @@ constexpr const char* kDrawingMainNamespace =
 constexpr const char* kPictureNamespace =
     "http://schemas.openxmlformats.org/drawingml/2006/picture";
 
-/// The value docx-rs writes into `a:xfrm/@rot`.
+/// The value written into `a:xfrm/@rot`.
 ///
-/// docx-rs stores `rot: u16` in whole degrees and writes
-/// `(self.rot as u32) * 60 * 1000`, i.e. 1/60000 degree units, which is exactly
-/// the unit the frozen header stores. A `Pic` that never calls `rotation()`
-/// still has `rot == 0` in Rust, so the attribute is always present and
-/// defaults to "0".
+/// `Pic::rotation()` carries the final OOXML value in 1/60000 degree units
+/// (e.g. 60000 is 1 degree), matching the value read from an existing package.
+/// An unset rotation is written as "0".
 std::int32_t xfrm_rotation(const Pic& pic) {
   const Maybe<std::int32_t> rotation = pic.rotation();
   return rotation.has() ? rotation.get() : 0;
@@ -143,8 +141,11 @@ void picture_size(const Pic& pic, std::uint32_t& width, std::uint32_t& height) {
   std::uint32_t pixels_h = 0;
   if (png_pixel_size(pic.data(), pixels_w, pixels_h) ||
       jpeg_pixel_size(pic.data(), pixels_w, pixels_h)) {
-    width = pixels_w * kEmuPerPixel;
-    height = pixels_h * kEmuPerPixel;
+    const std::int64_t max = static_cast<std::int64_t>(UINT32_MAX);
+    const std::int64_t raw_w = static_cast<std::int64_t>(pixels_w) * kEmuPerPixel;
+    const std::int64_t raw_h = static_cast<std::int64_t>(pixels_h) * kEmuPerPixel;
+    width = static_cast<std::uint32_t>(raw_w > max ? max : raw_w);
+    height = static_cast<std::uint32_t>(raw_h > max ? max : raw_h);
   }
 }
 

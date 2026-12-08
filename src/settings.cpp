@@ -116,7 +116,7 @@ void Settings::build_to(xml::EventWriter& writer) const {
     std::string value;
     value.reserve(doc_id_.get().size() + 2);
     value.push_back('{');
-    value += doc_id_.get();
+    value += escape_owned(doc_id_.get());
     value.push_back('}');
     writer.start("w15:docId").attr("w15:val", value).end();
   }

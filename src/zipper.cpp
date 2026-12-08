@@ -15,6 +15,9 @@ namespace {
 // 19% quicker than level 6 at the same output size.
 constexpr mz_uint kLevelAndFlags = 4;
 
+/// Refuse absurd entries from untrusted archives before allocating memory.
+constexpr std::uint64_t kMaxEntrySize = 512ULL * 1024ULL * 1024ULL;
+
 mz_zip_archive make_empty_archive() {
   mz_zip_archive archive;
   std::memset(&archive, 0, sizeof(archive));
@@ -42,6 +45,10 @@ ZipWriter::ZipWriter(ZipWriter&& other) noexcept
 
 ZipWriter& ZipWriter::operator=(ZipWriter&& other) noexcept {
   if (this != &other) {
+    if (impl_ != nullptr && impl_->open) {
+      mz_zip_writer_end(&impl_->archive);
+      impl_->open = false;
+    }
     delete impl_;
     impl_ = other.impl_;
     buffer_ = std::move(other.buffer_);
@@ -165,12 +172,15 @@ std::vector<std::string> ZipReader::names() const {
   const mz_uint count = mz_zip_reader_get_num_files(&impl_->archive);
   result.reserve(count);
   for (mz_uint i = 0; i < count; ++i) {
-    char name[512];
-    const mz_uint len =
-        mz_zip_reader_get_filename(&impl_->archive, i, name, static_cast<mz_uint>(sizeof(name)));
-    if (len > 0) {
-      result.emplace_back(name, len - 1);  // len includes the terminating NUL
+    // Passing a zero-size buffer asks miniz for the required length, including
+    // the terminating NUL. Long part names are legal in OPC packages.
+    const mz_uint len = mz_zip_reader_get_filename(&impl_->archive, i, nullptr, 0);
+    if (len <= 1) {
+      continue;
     }
+    std::vector<char> name(static_cast<std::size_t>(len));
+    mz_zip_reader_get_filename(&impl_->archive, i, name.data(), len);
+    result.emplace_back(name.data(), static_cast<std::size_t>(len - 1));
   }
   return result;
 }
@@ -187,6 +197,9 @@ std::string ZipReader::read(const std::string& name) const {
   mz_zip_archive_file_stat stat;
   if (!mz_zip_reader_file_stat(&impl_->archive, static_cast<mz_uint>(index), &stat)) {
     throw ZipError("cannot stat archive entry: " + name);
+  }
+  if (stat.m_uncomp_size > kMaxEntrySize) {
+    throw ZipError("archive entry too large: " + name);
   }
   std::string out;
   out.resize(static_cast<std::size_t>(stat.m_uncomp_size));

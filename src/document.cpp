@@ -128,6 +128,7 @@ void DocumentChild::build_to(xml::EventWriter& w) const {
 }
 
 void Document::build_to(xml::EventWriter& w) const {
+  w.assign_para_ids();
   w.declaration(true);
   write_document_root(w);
   w.start("w:body");
@@ -153,6 +154,7 @@ void HeaderChild::build_to(xml::EventWriter& w) const {
 }
 
 void Header::build_to(xml::EventWriter& w) const {
+  w.assign_para_ids();
   w.declaration(true);
   write_header_footer_root(w, "w:hdr");
   for (std::size_t i = 0; i < children_.size(); ++i) {
@@ -162,6 +164,7 @@ void Header::build_to(xml::EventWriter& w) const {
 }
 
 void Footer::build_to(xml::EventWriter& w) const {
+  w.assign_para_ids();
   w.declaration(true);
   write_header_footer_root(w, "w:ftr");
   for (std::size_t i = 0; i < children_.size(); ++i) {

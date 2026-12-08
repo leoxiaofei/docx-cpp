@@ -50,12 +50,12 @@ class Level {
   }
   /// `<w:numFmt w:val="..."/>` (`decimal`, `decimalEnclosedCircle`, ...)
   Level& format(const std::string& num_fmt) {
-    format_ = num_fmt;
+    format_ = escape_owned(num_fmt);
     return *this;
   }
   /// `<w:lvlText w:val="..."/>` (`"%1."`, `"(%2)"`, ...)
   Level& text(const std::string& lvl_text) {
-    text_ = lvl_text;
+    text_ = escape_owned(lvl_text);
     return *this;
   }
   /// `<w:lvlJc w:val="..."/>`

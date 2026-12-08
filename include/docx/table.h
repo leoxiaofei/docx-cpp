@@ -11,10 +11,10 @@
 // `closed_border_el!` / `closed_w_with_type_el!` macros they expand to), which
 // is what keeps the serialization byte-identical to docx-rs.
 //
-// Note that docx-rs performs no escaping for any of these values (unlike
-// `Text::new`, `Name::new` or `RunFonts`): `TableStyle`, `Justification`,
-// border colour strings and shading values are written verbatim. The same is
-// done here.
+// Element and attribute order follow docx-rs. Unlike the original, this port
+// escapes user-supplied strings (style ids, border colours, table-position
+// anchors and similar) at serialization time so arbitrary input cannot produce
+// malformed XML. Enum values and fixed namespace URIs are unchanged.
 #pragma once
 
 #include <cstddef>

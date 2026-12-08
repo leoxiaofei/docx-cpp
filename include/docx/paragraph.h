@@ -34,6 +34,11 @@
 
 namespace docx {
 
+/// Default `w14:paraId` used by a standalone paragraph and as the first id of
+/// every generated part. `Docx`/`Document` assign fresh ids to paragraphs that
+/// still carry this sentinel.
+constexpr const char* kDefaultParaId = "12345678";
+
 // ---------------------------------------------------------------------------
 // Hyperlink relationship ids
 // ---------------------------------------------------------------------------
@@ -284,8 +289,9 @@ class Hyperlink {
   const std::string& link() const { return link_; }
   /// Relationship id; empty for `HyperlinkType::Anchor`.
   const std::string& rid() const { return rid_; }
-  /// Overrides the generated `rIdHyperlinkN`. Needed to round-trip a document
-  /// whose relationship ids must be preserved verbatim.
+  /// Overrides the generated `rIdHyperlinkN`. Copies keep the same id so
+  /// repeated occurrences of one link share one relationship; `Docx::build()`
+  /// de-duplicates relationship entries.
   Hyperlink& rid(const std::string& id) {
     rid_ = id;
     return *this;
@@ -489,10 +495,7 @@ class Paragraph {
   void build_to(xml::EventWriter& w) const;
 
  private:
-  /// docx-rs `generate_para_id()` returns this constant in test builds; the
-  /// port keeps it as the default so a default paragraph serializes like the
-  /// Rust one.
-  std::string id_ = "12345678";
+  std::string id_ = kDefaultParaId;
   std::vector<ParagraphChild> children_;
   ParagraphProperty property_;
 };

@@ -17,6 +17,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <utility>
 #include <vector>
@@ -70,6 +71,15 @@ class EventWriter {
   /// True when every opened element has been closed.
   bool balanced() const { return frames_.empty(); }
 
+  /// Enable per-part `w14:paraId` generation. The first call yields `first`.
+  /// When disabled (the default), `next_para_id()` returns the fixed default so
+  /// a standalone `Paragraph::build()` stays byte-identical to docx-rs tests.
+  void assign_para_ids(std::uint32_t first = 0x12345678u) {
+    assign_para_ids_ = true;
+    next_para_id_ = first;
+  }
+  std::string next_para_id();
+
  private:
   struct Frame {
     std::size_t name_off;
@@ -82,6 +92,8 @@ class EventWriter {
   std::string out_;
   std::string names_;
   std::vector<Frame> frames_;
+  bool assign_para_ids_ = false;
+  std::uint32_t next_para_id_ = 0x12345678u;
 };
 
 }  // namespace xml

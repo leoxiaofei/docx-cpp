@@ -1,6 +1,7 @@
 #include "docx/escape.h"
 
 #include <cstddef>
+#include <cstdint>
 
 namespace docx {
 namespace {
@@ -17,6 +18,24 @@ inline bool needs_escape(unsigned char c) {
       return true;
     default:
       return false;
+  }
+}
+
+void append_utf8(std::string& out, std::uint32_t codepoint) {
+  if (codepoint < 0x80) {
+    out.push_back(static_cast<char>(codepoint));
+  } else if (codepoint < 0x800) {
+    out.push_back(static_cast<char>(0xC0 | (codepoint >> 6)));
+    out.push_back(static_cast<char>(0x80 | (codepoint & 0x3F)));
+  } else if (codepoint < 0x10000) {
+    out.push_back(static_cast<char>(0xE0 | (codepoint >> 12)));
+    out.push_back(static_cast<char>(0x80 | ((codepoint >> 6) & 0x3F)));
+    out.push_back(static_cast<char>(0x80 | (codepoint & 0x3F)));
+  } else {
+    out.push_back(static_cast<char>(0xF0 | (codepoint >> 18)));
+    out.push_back(static_cast<char>(0x80 | ((codepoint >> 12) & 0x3F)));
+    out.push_back(static_cast<char>(0x80 | ((codepoint >> 6) & 0x3F)));
+    out.push_back(static_cast<char>(0x80 | (codepoint & 0x3F)));
   }
 }
 
@@ -85,6 +104,46 @@ std::string replace_escaped(const std::string& text) {
       continue;
     }
     const std::size_t rest = n - i;
+    // Numeric character references (`&#xA;`, `&#10;`, `&#x41;`, ...). The
+    // writer emits `&#xA;` for newlines in `w:instrText`, so decoding only the
+    // named entities would corrupt a round trip.
+    if (rest >= 4 && text[i + 1] == '#') {
+      std::size_t j = i + 2;
+      int base = 10;
+      if (j < n && (text[j] == 'x' || text[j] == 'X')) {
+        base = 16;
+        ++j;
+      }
+      std::uint32_t codepoint = 0;
+      std::size_t digits = 0;
+      while (j < n) {
+        const char ch = text[j];
+        int digit = -1;
+        if (ch >= '0' && ch <= '9') {
+          digit = ch - '0';
+        } else if (base == 16 && ch >= 'a' && ch <= 'f') {
+          digit = ch - 'a' + 10;
+        } else if (base == 16 && ch >= 'A' && ch <= 'F') {
+          digit = ch - 'A' + 10;
+        }
+        if (digit < 0 || digit >= base) {
+          break;
+        }
+        codepoint = codepoint * static_cast<std::uint32_t>(base) +
+                    static_cast<std::uint32_t>(digit);
+        ++digits;
+        ++j;
+        if (j - i > 12) {
+          break;
+        }
+      }
+      if (digits != 0 && j < n && text[j] == ';' && codepoint != 0 &&
+          codepoint <= 0x10FFFF && !(codepoint >= 0xD800 && codepoint <= 0xDFFF)) {
+        append_utf8(decoded, codepoint);
+        i = j + 1;
+        continue;
+      }
+    }
     if (rest >= 4 && text.compare(i, 4, "&lt;") == 0) {
       decoded += '<';
       i += 4;

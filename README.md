@@ -244,7 +244,8 @@ the crate intentionally deviates from the schema. Notable ones the port keeps:
 * `word/styles.xml` has **no** `<?xml …?>` declaration, while `word/numbering.xml` does.
 * `Styles::build_to` injects a `Normal` paragraph style when the user added none.
 * `Run::add_text` strips `\n`; `Text` escapes `\n` to `&#xA;` and drops `\r`.
-* Paragraphs carry `w14:paraId` (default `12345678`).
+* Paragraphs carry `w14:paraId`: a standalone `Paragraph` uses `12345678`, and
+  `Document`/`Docx` give each paragraph a fresh id per part so they stay unique.
 
 The unit tests assert the same literal XML strings as the upstream Rust tests,
 so a regression in any of the above shows up as a failing assertion.

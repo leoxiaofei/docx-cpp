@@ -5,6 +5,7 @@
 #include <set>
 
 #include "docx/build_xml.h"
+#include "docx/escape.h"
 
 namespace docx {
 namespace {
@@ -56,18 +57,41 @@ std::size_t collect_hyperlinks(const Paragraph& paragraph, Rels& rels) {
       continue;
     }
     const Hyperlink& link = children[i].hyperlink();
-    if (link.type() != HyperlinkType::External) {
+    if (link.type() != HyperlinkType::External || link.rid().empty()) {
       continue;
     }
-    // The rid is fixed at construction time (`rIdHyperlinkN`, like docx-rs),
-    // so it cannot clash with the numeric rIds used for package parts.
-    rels.add_relationship(Relationship(link.rid(),
+    // A reader preserves the original `r:id`, which in real Word documents is
+    // often a numeric `rIdN`. Never emit the same Id twice.
+    if (rels.has_id(link.rid())) {
+      continue;
+    }
+    rels.add_relationship(Relationship(escape_owned(link.rid()),
                                        std::string(kRelTypeBase) + "hyperlink",
                                        link.link())
                               .target_mode("External"));
     ++added;
   }
   return added;
+}
+
+/// Reserve relationship ids that came from the source package and must not be
+/// reused for parts generated here.
+void collect_hyperlink_ids(const std::vector<ParagraphChild>& children,
+                           std::set<std::string>& ids) {
+  for (std::size_t i = 0; i < children.size(); ++i) {
+    if (children[i].kind() != ParagraphChild::Kind::Hyperlink) {
+      continue;
+    }
+    const Hyperlink& link = children[i].hyperlink();
+    if (link.type() == HyperlinkType::External && !link.rid().empty()) {
+      ids.insert(link.rid());
+    }
+    collect_hyperlink_ids(link.children(), ids);
+  }
+}
+
+void collect_hyperlink_ids(const Paragraph& paragraph, std::set<std::string>& ids) {
+  collect_hyperlink_ids(paragraph.children(), ids);
 }
 
 /// Visit every paragraph reachable from a document child.
@@ -291,7 +315,6 @@ Docx::Docx() {
   core_props_.creator = "docx-cpp";
   core_props_.last_modified_by = "docx-cpp";
   core_props_.revision = "1";
-  doc_id_ = "12345678";
 }
 
 Docx& Docx::header(const Header& h) {
@@ -380,7 +403,6 @@ Docx& Docx::custom_property(const std::string& name, const std::string& value) {
 
 Docx& Docx::doc_id(const std::string& id) {
   // docx-rs stores this on the settings part (`<w15:docId>`), not on the body.
-  doc_id_ = id;
   settings_.doc_id(id);
   return *this;
 }
@@ -401,6 +423,17 @@ XMLDocx Docx::build() {
   std::set<std::string> taken_ids;
   for (std::size_t i = 0; i < body_pictures.size(); ++i) {
     taken_ids.insert(body_pictures[i].first);
+  }
+  for (std::size_t i = 0; i < document_.children().size(); ++i) {
+    for_each_paragraph(document_.children()[i],
+                       [&taken_ids](const Paragraph& paragraph) {
+                         collect_hyperlink_ids(paragraph, taken_ids);
+                       });
+  }
+  for (std::size_t i = 0; i < extra_parts_.size(); ++i) {
+    if (!extra_parts_[i].rel_id.empty()) {
+      taken_ids.insert(extra_parts_[i].rel_id);
+    }
   }
 
   // --- relationships inside word/ -----------------------------------------
@@ -467,9 +500,10 @@ XMLDocx Docx::build() {
   // Parts we do not model keep the relationship id the document already uses.
   for (std::size_t i = 0; i < extra_parts_.size(); ++i) {
     const XMLDocx::ExtraPart& part = extra_parts_[i];
-    if (!part.rel_id.empty()) {
+    if (!part.rel_id.empty() && !document_rels.has_id(part.rel_id)) {
       document_rels.add_relationship(
-          Relationship(part.rel_id, part.rel_type, part.rel_target));
+          Relationship(escape_owned(part.rel_id), escape_owned(part.rel_type),
+                       escape_owned(part.rel_target)));
     }
   }
 
@@ -478,6 +512,9 @@ XMLDocx Docx::build() {
   std::vector<std::pair<std::string, std::string> > media;
   std::size_t media_index = 0;
   for (std::size_t i = 0; i < body_pictures.size(); ++i) {
+    if (document_rels.has_id(body_pictures[i].first)) {
+      continue;
+    }
     const std::string file = "image" + number_suffix(media_index++) + "." +
                              image_extension(body_pictures[i].second);
     document_rels.add_relationship(Relationship(
@@ -503,19 +540,8 @@ XMLDocx Docx::build() {
                             "application/vnd.openxmlformats-package.relationships+xml");
   content_types.add_default("xml", "application/xml");
   content_types.add_default("png", "image/png");
-  // A JPEG (or GIF/BMP/TIFF) handed back by the reader keeps its own extension
-  // and content type instead of being relabelled as a PNG.
-  for (std::size_t i = 0; i < media.size(); ++i) {
-    const std::string& name = media[i].first;
-    const std::size_t dot = name.find_last_of('.');
-    if (dot == std::string::npos) {
-      continue;
-    }
-    const std::string extension = name.substr(dot + 1);
-    if (extension != "png") {
-      content_types.add_default(extension, image_content_type(extension.c_str()));
-    }
-  }
+  // Media defaults are added after the header/footer media walk below, so an
+  // image that lives only in a header still gets its Content_Types entry.
 
   content_types.add_override("/word/document.xml", kContentTypeMain);
   content_types.add_override("/word/styles.xml", kContentTypeStyles);
@@ -538,7 +564,8 @@ XMLDocx Docx::build() {
   }
   // Parts carried through unchanged keep an explicit content type.
   for (std::size_t i = 0; i < extra_parts_.size(); ++i) {
-    content_types.add_override("/" + extra_parts_[i].name, extra_parts_[i].content_type);
+    content_types.add_override("/" + escape_owned(extra_parts_[i].name),
+                               escape_owned(extra_parts_[i].content_type));
   }
 
   // --- parts ---------------------------------------------------------------
@@ -553,7 +580,6 @@ XMLDocx Docx::build() {
   }
   out.footnotes = footnotes_.build();
   out.extra_parts = extra_parts_;
-  out.content_type = content_types.build();
   out.rels = package_rels.build();
   out.document_rels = document_rels.build();
   out.core = DocPropsCore(core_props_).build();
@@ -615,7 +641,23 @@ XMLDocx Docx::build() {
       out.footers_rels[i] = footer_rels.build();
     }
   }
-  // Header and footer pictures were appended to `media` above.
+  // Header and footer pictures were appended to `media` above. Declare their
+  // extensions now, after every media part is known, and only then serialize
+  // [Content_Types].xml.
+  std::set<std::string> declared_extensions;
+  declared_extensions.insert("png");
+  for (std::size_t i = 0; i < media.size(); ++i) {
+    const std::string& name = media[i].first;
+    const std::size_t dot = name.find_last_of('.');
+    if (dot == std::string::npos) {
+      continue;
+    }
+    const std::string extension = name.substr(dot + 1);
+    if (declared_extensions.insert(extension).second) {
+      content_types.add_default(extension, image_content_type(extension.c_str()));
+    }
+  }
+  out.content_type = content_types.build();
   out.media = media;
   return out;
 }

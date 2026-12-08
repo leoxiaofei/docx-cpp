@@ -186,3 +186,11 @@ TEST_CASE("styles: BuildXML::build matches build_to") {
   Styles c;
   CHECK_EQ(c.build(), build_of(c));
 }
+
+TEST_CASE("styles: next style id is escaped") {
+  Style style("A", StyleType::Paragraph);
+  style.next("B&\"C");
+  const std::string xml = build_of(style);
+  CHECK(xml.find("<w:next w:val=\"B&amp;&quot;C\" />") != std::string::npos);
+  CHECK(xml.find("&amp;amp;") == std::string::npos);
+}

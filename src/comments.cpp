@@ -18,7 +18,7 @@ void Comment::build_to(xml::EventWriter& w) const {
   w.start("w:comment");
   w.attr_uint("w:id", id_);
   w.attr("w:author", escape_owned(author_));
-  w.attr("w:date", date_);
+  w.attr("w:date", escape_owned(date_));
   for (std::size_t i = 0; i < children_.size(); ++i) {
     children_[i].build_to(w);
   }
@@ -27,9 +27,9 @@ void Comment::build_to(xml::EventWriter& w) const {
 
 void CommentEx::build_to(xml::EventWriter& w) const {
   w.start("w15:commentEx");
-  w.attr("w15:paraId", para_id_);
+  w.attr("w15:paraId", escape_owned(para_id_));
   if (parent_para_id_.has()) {
-    w.attr("w15:paraIdParent", parent_para_id_.get());
+    w.attr("w15:paraIdParent", escape_owned(parent_para_id_.get()));
   }
   w.attr("w15:done", done_ ? "1" : "0");
   w.end();
@@ -45,6 +45,7 @@ void CommentsExtended::build_to(xml::EventWriter& w) const {
   w.end();
 }
 void Comments::build_to(xml::EventWriter& w) const {
+  w.assign_para_ids();
   // Namespace set copied verbatim from docx-rs xml_builder/comments.rs.
   w.declaration(true);
   w.start("w:comments");

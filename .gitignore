@@ -27,6 +27,8 @@ __pycache__/
 
 # Scratch / local reference checkout
 .scratch/
+# Agent working notes, not part of the project
+.workbuddy/
 
 # Rust benchmark harness
 bench/rust/target/

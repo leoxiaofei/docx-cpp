@@ -194,3 +194,12 @@ TEST_CASE("numbering: BuildXML::build matches build_to") {
   Numberings c;
   CHECK_EQ(c.build(), build_of(c));
 }
+
+TEST_CASE("numbering: level text and format are escaped") {
+  Level level(0);
+  level.format("decimal\"x").text("%1.&x");
+  const std::string xml = build_of(level);
+  CHECK(xml.find("w:val=\"decimal&quot;x\"") != std::string::npos);
+  CHECK(xml.find("w:val=\"%1.&amp;x\"") != std::string::npos);
+  CHECK(xml.find("&amp;amp;") == std::string::npos);
+}

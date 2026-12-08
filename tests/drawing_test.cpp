@@ -397,3 +397,24 @@ TEST_CASE("drawing: wrapNone and an aligned position") {
   CHECK(xml.find("<wp:wrapNone />") != std::string::npos);
   CHECK(xml.find("<wp:align>center</wp:align>") != std::string::npos);
 }
+
+TEST_CASE("drawing: huge PNG dimensions clamp instead of wrapping") {
+  std::string png(24, '\0');
+  png[0] = static_cast<char>(0x89);
+  png[1] = 'P'; png[2] = 'N'; png[3] = 'G';
+  png[4] = '\r'; png[5] = '\n'; png[6] = static_cast<char>(0x1A); png[7] = '\n';
+  png[12] = 'I'; png[13] = 'H'; png[14] = 'D'; png[15] = 'R';
+  const auto put_be32 = [&png](int at, std::uint32_t value) {
+    png[at] = static_cast<char>((value >> 24) & 0xFF);
+    png[at + 1] = static_cast<char>((value >> 16) & 0xFF);
+    png[at + 2] = static_cast<char>((value >> 8) & 0xFF);
+    png[at + 3] = static_cast<char>(value & 0xFF);
+  };
+  put_be32(16, 0xFFFFFFFFu);
+  put_be32(20, 1u);
+
+  docx::Pic pic("rIdImage3", png);  // no explicit size
+  const std::string xml = build(docx::Drawing(pic));
+  CHECK(xml.find("cx=\"4294967295\"") != std::string::npos);
+  CHECK(xml.find("cy=\"9525\"") != std::string::npos);
+}

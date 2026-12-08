@@ -44,6 +44,16 @@ bool contains(const std::string& haystack, const std::string& needle) {
   return haystack.find(needle) != std::string::npos;
 }
 
+std::size_t count_of(const std::string& haystack, const std::string& needle) {
+  std::size_t count = 0;
+  std::size_t at = 0;
+  while ((at = haystack.find(needle, at)) != std::string::npos) {
+    ++count;
+    at += needle.size();
+  }
+  return count;
+}
+
 }  // namespace
 
 TEST_CASE("document: hello world matches the docx-rs golden string") {
@@ -441,4 +451,112 @@ TEST_CASE("docx: a picture with no explicit size takes it from the image bytes")
   // 1 px at 96 dpi = 9525 EMU; a zero extent would make the picture invisible.
   CHECK(contains(xml.document, "cx=\"9525\" cy=\"9525\""));
   CHECK(xml.media[0].first == "image1.png");
+}
+
+TEST_CASE("docx: generated paragraph ids are unique within a part") {
+  docx::Docx builder;
+  builder.add_paragraph(docx::Paragraph().add_text("one"));
+  builder.add_paragraph(docx::Paragraph().add_text("two"));
+
+  const std::string xml = builder.build().document;
+  CHECK(contains(xml, "w14:paraId=\"12345678\""));
+  CHECK(contains(xml, "w14:paraId=\"12345679\""));
+  CHECK(!contains(xml, "w14:paraId=\"12345678\"><w:pPr><w:rPr /></w:pPr></w:p><w:p w14:paraId=\"12345678\""));
+}
+
+TEST_CASE("docx: a preserved numeric hyperlink rId is not reused") {
+  docx::reset_hyperlink_id();
+  docx::Hyperlink link("https://example.com");
+  link.rid("rId1");  // what a reader sees in a real Word package
+
+  docx::Paragraph paragraph;
+  paragraph.add_hyperlink(link);
+  docx::Docx builder;
+  builder.add_paragraph(paragraph);
+
+  const docx::XMLDocx xml = builder.build();
+  CHECK(count_of(xml.document_rels, "Id=\"rId1\"") == 1);
+  CHECK(contains(xml.document_rels, "relationships/hyperlink"));
+  CHECK(!contains(xml.document_rels, "Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\""));
+}
+
+TEST_CASE("docx: an extra part rId is not reused by a generated part") {
+  docx::XMLDocx::ExtraPart part;
+  part.name = "word/charts/chart1.xml";
+  part.content = "<chart />";
+  part.rel_id = "rId1";
+  part.rel_type = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart";
+  part.rel_target = "charts/chart1.xml";
+  part.content_type = "application/vnd.openxmlformats-officedocument.drawingml.chart+xml";
+
+  docx::Docx builder;
+  builder.extra_parts(std::vector<docx::XMLDocx::ExtraPart>(1, part));
+  const docx::XMLDocx xml = builder.build();
+
+  CHECK(count_of(xml.document_rels, "Id=\"rId1\"") == 1);
+  CHECK(contains(xml.document_rels, "chart1.xml"));
+}
+
+TEST_CASE("docx: copying a linked paragraph emits one relationship") {
+  docx::reset_hyperlink_id();
+  docx::Hyperlink link("https://example.com/twice");
+  docx::Paragraph paragraph;
+  paragraph.add_hyperlink(link);
+
+  docx::Docx builder;
+  builder.add_paragraph(paragraph);
+  builder.add_paragraph(paragraph);
+
+  const docx::XMLDocx xml = builder.build();
+  CHECK(count_of(xml.document, "r:id=\"rIdHyperlink1\"") == 2);
+  CHECK(count_of(xml.document_rels, "Id=\"rIdHyperlink1\"") == 1);
+}
+
+TEST_CASE("docx: two JPEGs declare the jpeg content type once") {
+  const std::string jpeg("\xFF\xD8\xFF\xE0", 4);
+  docx::Docx builder;
+  docx::Paragraph paragraph;
+  paragraph.add_run(docx::Run().add_image(docx::Pic("rIdImage1", jpeg)));
+  paragraph.add_run(docx::Run().add_image(docx::Pic("rIdImage2", jpeg)));
+  builder.add_paragraph(paragraph);
+
+  const docx::XMLDocx xml = builder.build();
+  REQUIRE(xml.media.size() == 2);
+  CHECK(count_of(xml.content_type, "Extension=\"jpeg\"") == 1);
+}
+
+TEST_CASE("docx: a header-only JPEG declares image/jpeg in Content_Types") {
+  const std::string jpeg("\xFF\xD8\xFF\xE0", 4);
+  docx::Header header;
+  header.add_paragraph(
+      docx::Paragraph().add_run(docx::Run().add_image(docx::Pic("rIdImageHeader", jpeg))));
+
+  docx::Docx builder;
+  builder.header(header);
+  const docx::XMLDocx xml = builder.build();
+
+  REQUIRE(xml.media.size() == 1);
+  CHECK(xml.media[0].first == "image1.jpeg");
+  REQUIRE(xml.headers_rels.size() == 1);
+  CHECK(contains(xml.headers_rels[0], "media/image1.jpeg"));
+  CHECK(contains(xml.content_type, "Extension=\"jpeg\""));
+  CHECK(contains(xml.content_type, "image/jpeg"));
+}
+
+TEST_CASE("docx: user-supplied strings in attributes are escaped") {
+  docx::Docx builder;
+  builder.created_at("2026-01-01T00:00:00Z&x");
+  docx::Comment comment(1, "author", "2026-01-01T00:00:00Z\"x", "text");
+  builder.add_comment(comment);
+  builder.add_bookmark_start(7, "a&b");
+  docx::Hyperlink link("jump&here", docx::HyperlinkType::Anchor);
+  docx::Paragraph paragraph;
+  paragraph.add_hyperlink(link);
+  builder.add_paragraph(paragraph);
+
+  const docx::XMLDocx xml = builder.build();
+  CHECK(contains(xml.core, "2026-01-01T00:00:00Z&amp;x"));
+  CHECK(contains(xml.comments, "w:date=\"2026-01-01T00:00:00Z&quot;x\""));
+  CHECK(contains(xml.document, "w:name=\"a&amp;b\""));
+  CHECK(contains(xml.document, "w:anchor=\"jump&amp;here\""));
 }

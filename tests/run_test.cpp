@@ -489,3 +489,27 @@ TEST_CASE("run: raw xml is re-emitted verbatim") {
   const std::string xml = build(run);
   CHECK(xml.find("<w:pict><v:shape id=\"x\" /></w:pict>") != std::string::npos);
 }
+
+TEST_CASE("run: rvalue text strips newlines like the lvalue overload") {
+  docx::Run run;
+  run.add_text(std::string("first\nsecond"));
+  CHECK(build(run) ==
+        "<w:r><w:rPr /><w:t xml:space=\"preserve\">firstsecond</w:t></w:r>");
+}
+
+TEST_CASE("run: string properties are escaped once") {
+  docx::RunProperty property;
+  property.color("FF0000\"x").highlight("red&x").underline("single\"x");
+
+  const std::string xml = build(property);
+  CHECK(xml.find("<w:color w:val=\"FF0000&quot;x\" />") != std::string::npos);
+  CHECK(xml.find("<w:highlight w:val=\"red&amp;x\" />") != std::string::npos);
+  CHECK(xml.find("<w:u w:val=\"single&quot;x\" />") != std::string::npos);
+  CHECK(xml.find("&amp;amp;") == std::string::npos);
+}
+
+TEST_CASE("shading: attribute values are escaped") {
+  const docx::Shading shading("clear", "a&b", "c\"d");
+  CHECK(build(shading) ==
+        "<w:shd w:val=\"clear\" w:color=\"a&amp;b\" w:fill=\"c&quot;d\" />");
+}

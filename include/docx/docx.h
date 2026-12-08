@@ -238,7 +238,6 @@ class Docx {
   CoreProps core_props_;
   DocPropsCustom custom_props_;
 
-  std::string doc_id_;
   std::vector<Header> headers_;
   std::vector<Footer> footers_;
   // Reference type of each header/footer part, in the same order.

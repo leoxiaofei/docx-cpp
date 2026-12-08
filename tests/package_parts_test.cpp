@@ -25,6 +25,8 @@
 
 #include <string>
 
+#include "docx/comments.h"
+#include "docx/escape.h"
 #include "docx/package_parts.h"
 
 namespace {
@@ -293,4 +295,36 @@ TEST_CASE("DocPropsCustom: several properties, and a repeated name") {
   expect_xml(
       overwritten,
       R"xml(<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"><property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="Foo"><vt:lpwstr>2</vt:lpwstr></property></Properties>)xml");
+}
+
+TEST_CASE("Rels: has_id reports already registered relationship ids") {
+  docx::Rels rels;
+  CHECK_FALSE(rels.has_id("rId1"));
+  rels.add_relationship(docx::Relationship("rId1", "type", "target"));
+  CHECK(rels.has_id("rId1"));
+  CHECK_FALSE(rels.has_id("rId2"));
+}
+
+TEST_CASE("replace_escaped: numeric character references are decoded") {
+  CHECK(docx::replace_escaped("a&#xA;b&#10;c&#x41;") == "a\nb\ncA");
+  CHECK(docx::replace_escaped("&amp;#xA;") == "&#xA;");
+}
+
+TEST_CASE("settings: docId and core dates are escaped") {
+  docx::Settings settings;
+  settings.doc_id("abc&\"def");
+  CHECK(settings.build().find("{abc&amp;&quot;def}") != std::string::npos);
+
+  docx::CoreProps props;
+  props.created = "2020-01-01T00:00:00Z&x";
+  CHECK(docx::DocPropsCore(props).build().find("2020-01-01T00:00:00Z&amp;x") !=
+        std::string::npos);
+}
+
+TEST_CASE("commentsExtended: para ids are escaped") {
+  docx::CommentsExtended extended;
+  extended.add(docx::CommentEx("a&b").parent_para_id("c\"d"));
+  const std::string xml = extended.build();
+  CHECK(xml.find("w15:paraId=\"a&amp;b\"") != std::string::npos);
+  CHECK(xml.find("w15:paraIdParent=\"c&quot;d\"") != std::string::npos);
 }

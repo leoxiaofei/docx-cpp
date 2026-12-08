@@ -102,9 +102,9 @@ class Style {
     based_on_ = escape_owned(std::move(v));
     return *this;
   }
-  /// `<w:next w:val="..."/>`; `Next::new` stores the value verbatim.
+  /// `<w:next w:val="..."/>`. Style ids are user data, so escape them here.
   Style& next(std::string v) {
-    next_ = std::move(v);
+    next_ = escape_owned(std::move(v));
     return *this;
   }
   /// `<w:link w:val="..."/>`, escaped like `Link::new`.

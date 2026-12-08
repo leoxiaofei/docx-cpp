@@ -191,14 +191,13 @@ RunProperty& RunProperty::spacing(std::int32_t value) {
 }
 
 RunProperty& RunProperty::color(const std::string& value) {
-  // `Color::new` stores the value verbatim (a hex string or `auto`).
-  color_ = value;
+  // Accept the usual hex value or `auto`, but never let arbitrary XML through.
+  color_ = escape_owned(value);
   return *this;
 }
 
 RunProperty& RunProperty::highlight(const std::string& value) {
-  // `Highlight::new` stores the value verbatim.
-  highlight_ = value;
+  highlight_ = escape_owned(value);
   return *this;
 }
 
@@ -208,8 +207,7 @@ RunProperty& RunProperty::vert_align(VertAlignType a) {
 }
 
 RunProperty& RunProperty::underline(const std::string& value) {
-  // `Underline::new` stores the value verbatim.
-  underline_ = value;
+  underline_ = escape_owned(value);
   return *this;
 }
 
@@ -459,10 +457,9 @@ void Run::build_to(xml::EventWriter& w) const {
 // ---------------------------------------------------------------------------
 
 void BookmarkStart::build_to(xml::EventWriter& w) const {
-  // docx-rs passes both values as strings; the name is stored verbatim there.
   w.start("w:bookmarkStart");
   w.attr_uint("w:id", static_cast<unsigned long long>(id_));
-  w.attr("w:name", name_);
+  w.attr("w:name", escape_owned(name_));
   w.end();
 }
 

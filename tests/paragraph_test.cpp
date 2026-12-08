@@ -281,6 +281,13 @@ TEST_CASE("hyperlink: external relationship id") {
   reset_hyperlink_id();
 }
 
+TEST_CASE("hyperlink: anchor names are escaped") {
+  Hyperlink link("a&b\"c", HyperlinkType::Anchor);
+  const std::string xml = xml_of(link);
+  CHECK(xml.find("w:anchor=\"a&amp;b&quot;c\"") != std::string::npos);
+  CHECK(xml.find("&amp;amp;") == std::string::npos);
+}
+
 // ---------------------------------------------------------------------------
 // paragraph.rs
 // ---------------------------------------------------------------------------

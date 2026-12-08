@@ -14,7 +14,6 @@ option(DOCX_BUILD_BENCH      "Build the benchmark executables"    ON)
 option(DOCX_BUILD_EXAMPLES   "Build the example programs"         ON)
 option(DOCX_BUILD_TOOLS      "Build the fixture-audit helper"     ON)
 option(DOCX_WARN_AS_ERROR    "Treat compiler warnings as errors"  OFF)
-option(DOCX_USE_SYSTEM_ZLIB  "Link the system zlib instead of the bundled miniz" OFF)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)

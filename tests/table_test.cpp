@@ -893,3 +893,18 @@ TEST_CASE("table_property: an unset tblLook adds no bytes") {
   CHECK(build(with_look) == build(without_look));
   CHECK(build(without_look).find("<w:tblLook") == std::string::npos);
 }
+
+TEST_CASE("table: string properties are escaped") {
+  docx::TableBorder border;
+  border.color = "a&b\"c";
+  docx::TableBorders borders;
+  borders.top(border);
+
+  docx::TableProperty property;
+  property.style("Style&\"Id");
+  property.borders(borders);
+
+  const std::string xml = build(property);
+  CHECK(xml.find("w:color=\"a&amp;b&quot;c\"") != std::string::npos);
+  CHECK(xml.find("<w:tblStyle w:val=\"Style&amp;&quot;Id\" />") != std::string::npos);
+}

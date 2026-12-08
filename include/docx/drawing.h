@@ -96,8 +96,9 @@ struct AnchorInfo {
 
 /// A picture reference: the image bytes plus the geometry Word needs.
 ///
-/// `id` is the relationship id (`rId5`-style) that links `document.xml` to the
-/// media part; `Docx` assigns it when the package is built.
+/// `id` is the relationship id that links `document.xml` to the media part.
+/// Callers must supply an id unique within the part; the reader preserves the
+/// original id when round-tripping a package.
 class Pic {
  public:
   /// `data` holds the encoded image (PNG today, matching docx-rs's media

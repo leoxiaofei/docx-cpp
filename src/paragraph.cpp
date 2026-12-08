@@ -438,10 +438,10 @@ void ParagraphChild::build_to(xml::EventWriter& w) const {
 // ---------------------------------------------------------------------------
 Hyperlink::Hyperlink(const std::string& link, HyperlinkType type) : type_(type) {
   if (type_ == HyperlinkType::Anchor) {
-    // docx-rs stores anchors verbatim ...
-    link_ = link;
+    // Bookmarks are XML attributes too, so escape anchors even though docx-rs
+    // stores them verbatim.
+    link_ = escape_owned(link);
   } else {
-    // ... and escapes link targets, which is also what document.xml.rels needs.
     link_ = escape_owned(link);
     rid_ = create_hyperlink_rid(generate_hyperlink_id());
   }
@@ -463,7 +463,7 @@ void Hyperlink::build_to(xml::EventWriter& w) const {
   if (type_ == HyperlinkType::Anchor) {
     w.attr("w:anchor", link_);
   } else {
-    w.attr("r:id", rid_);
+    w.attr("r:id", escape_owned(rid_));
   }
   w.attr_uint("w:history", 1u);
   for (std::size_t i = 0; i < children_.size(); ++i) {
@@ -476,7 +476,7 @@ void Hyperlink::build_to(xml::EventWriter& w) const {
 // Paragraph
 // ---------------------------------------------------------------------------
 Paragraph& Paragraph::id(const std::string& para_id) {
-  id_ = para_id;
+  id_ = escape_owned(para_id);
   return *this;
 }
 
@@ -560,7 +560,8 @@ Paragraph& Paragraph::outline_lvl(std::size_t value) {
 }
 
 void Paragraph::build_to(xml::EventWriter& w) const {
-  w.start("w:p").attr("w14:paraId", id_);
+  const std::string para_id = id_ == kDefaultParaId ? w.next_para_id() : id_;
+  w.start("w:p").attr("w14:paraId", para_id);
   property_.build_to(w);
   for (std::size_t i = 0; i < children_.size(); ++i) {
     children_[i].build_to(w);

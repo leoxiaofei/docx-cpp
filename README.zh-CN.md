@@ -235,7 +235,8 @@ doc.pack("out.docx");
 * `word/styles.xml` **没有** `<?xml …?>` 声明，而 `word/numbering.xml` 有。
 * 当用户未添加任何样式时，`Styles::build_to` 会注入一个 `Normal` 段落样式。
 * `Run::add_text` 剥离 `\n`；`Text` 把 `\n` 转义为 `&#xA;` 并丢弃 `\r`。
-* 段落带有 `w14:paraId`（默认值 `12345678`）。
+* 段落带有 `w14:paraId`：单独构建的 `Paragraph` 使用 `12345678`，
+  `Document`/`Docx` 会为每个部件内的段落分配新的 id，保证其唯一。
 
 单元测试断言的字面 XML 字符串与上游 Rust 测试相同，因此上述任何一项出现回归都会表现为
 断言失败。

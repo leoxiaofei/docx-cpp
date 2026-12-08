@@ -6,6 +6,8 @@
 #include <utility>
 #include <vector>
 
+#include "docx/escape.h"
+
 namespace docx {
 namespace {
 
@@ -24,7 +26,7 @@ void write_border(xml::EventWriter& w, const char* name, const TableBorder& b) {
   w.attr("w:val", to_string(b.border));
   w.attr_uint("w:sz", static_cast<unsigned long long>(b.size));
   w.attr_uint("w:space", static_cast<unsigned long long>(b.space));
-  w.attr("w:color", b.color);
+  w.attr("w:color", escape_owned(b.color));
   w.end();
 }
 
@@ -533,16 +535,16 @@ void TablePositionProperty::build_to(xml::EventWriter& w) const {
                static_cast<long long>(right_from_text_.get()));
   }
   if (vertical_anchor_.has()) {
-    w.attr("w:vertAnchor", vertical_anchor_.get());
+    w.attr("w:vertAnchor", escape_owned(vertical_anchor_.get()));
   }
   if (horizontal_anchor_.has()) {
-    w.attr("w:horzAnchor", horizontal_anchor_.get());
+    w.attr("w:horzAnchor", escape_owned(horizontal_anchor_.get()));
   }
   if (position_x_alignment_.has()) {
-    w.attr("w:tblpXSpec", position_x_alignment_.get());
+    w.attr("w:tblpXSpec", escape_owned(position_x_alignment_.get()));
   }
   if (position_y_alignment_.has()) {
-    w.attr("w:tblpYSpec", position_y_alignment_.get());
+    w.attr("w:tblpYSpec", escape_owned(position_y_alignment_.get()));
   }
   if (position_x_.has()) {
     w.attr_int("w:tblpX", static_cast<long long>(position_x_.get()));
@@ -614,7 +616,7 @@ void TableProperty::build_to(xml::EventWriter& w) const {
   // A style has to come first, otherwise everything before it may be ignored
   // by Word (docx-rs comment in table_property.rs).
   if (style_.has()) {
-    w.start("w:tblStyle").attr("w:val", style_.get()).end();
+    w.start("w:tblStyle").attr("w:val", escape_owned(style_.get())).end();
   }
 
   write_width(w, "w:tblW", width_.width, width_.type);
@@ -640,7 +642,7 @@ void TableProperty::build_to(xml::EventWriter& w) const {
     // Not modelled by docx-rs; carried so the table keeps its "look" (header
     // row, banding) across a read/write cycle. Written last, as in the schema.
     w.start("w:tblLook");
-    if (look_->val.has()) w.attr("w:val", look_->val.get());
+    if (look_->val.has()) w.attr("w:val", escape_owned(look_->val.get()));
     if (look_->first_row.has()) w.attr("w:firstRow", look_->first_row.get() ? "1" : "0");
     if (look_->last_row.has()) w.attr("w:lastRow", look_->last_row.get() ? "1" : "0");
     if (look_->first_column.has()) {

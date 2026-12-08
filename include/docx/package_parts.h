@@ -106,6 +106,9 @@ class Rels : public BuildXML {
   /// Append one `<Relationship>`; relationships keep insertion order.
   Rels& add_relationship(const Relationship& relationship);
 
+  /// True when an `Id` has already been registered.
+  bool has_id(const std::string& id) const;
+
   void build_to(xml::EventWriter& writer) const override;
 
  private:

@@ -24,6 +24,15 @@ Rels& Rels::add_relationship(const Relationship& relationship) {
   return *this;
 }
 
+bool Rels::has_id(const std::string& id) const {
+  for (std::size_t i = 0; i < relationships_.size(); ++i) {
+    if (relationships_[i].id() == id) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void Rels::build_to(xml::EventWriter& writer) const {
   // `XMLBuilder::declaration(None)` - rels parts are never standalone.
   writer.declaration();

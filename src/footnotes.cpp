@@ -63,6 +63,7 @@ void Footnote::build_to(xml::EventWriter& w) const {
 }
 
 void Footnotes::build_to(xml::EventWriter& w) const {
+  w.assign_para_ids();
   w.declaration(true);
   write_footnotes_root(w);
   for (std::size_t i = 0; i < footnotes_.size(); ++i) {
