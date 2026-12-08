@@ -52,7 +52,7 @@ echo '--- tests ---'
 echo "tests exit=$?"
 tail -3 /tmp/tests.log
 echo '--- sanitizer reports (tests) ---'
-grep -cE 'ERROR: AddressSanitizer|runtime error:' /tmp/tests.log
+grep -cE 'ERROR: AddressSanitizer|runtime error:' /tmp/tests.log || true
 
 echo '--- fixture sweep under sanitizers ---'
 fails=0
@@ -61,4 +61,4 @@ for f in third_party/docx-rs/fixtures/*/*.docx; do
 done
 echo "roundtrip failures=$fails"
 echo '--- sanitizer reports (sweep) ---'
-grep -cE 'ERROR: AddressSanitizer|runtime error:' /tmp/sweep.log
+grep -cE 'ERROR: AddressSanitizer|runtime error:' /tmp/sweep.log || true
