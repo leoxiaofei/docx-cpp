@@ -302,3 +302,27 @@ TEST_CASE("docx: pack writes a file that can be read back") {
   CHECK(reader.has("word/document.xml"));
   CHECK(contains(reader.read("word/document.xml"), ">on disk<"));
 }
+
+TEST_CASE("docx: a content control wraps its content in sdtPr and sdtContent") {
+  docx::SdtProperties properties;
+  properties.alias("Name").tag("name").id(3);
+  properties.lock(docx::SdtLockType::SdtLocked);
+
+  docx::StructuredDataTag control;
+  control.properties(properties);
+  control.add_paragraph(docx::Paragraph().add_run(docx::Run().add_text("value")));
+
+  docx::Docx builder;
+  builder.add_content_control(control);
+
+  const docx::XMLDocx xml = builder.build();
+
+  CHECK(contains(xml.document, "<w:sdt><w:sdtPr>"));
+  CHECK(contains(xml.document, "<w:alias w:val=\"Name\" />"));
+  CHECK(contains(xml.document, "<w:tag w:val=\"name\" />"));
+  CHECK(contains(xml.document, "<w:id w:val=\"3\" />"));
+  CHECK(contains(xml.document, "<w:lock w:val=\"sdtLocked\" />"));
+  CHECK(contains(xml.document, "<w:sdtContent><w:p"));
+  CHECK(contains(xml.document, ">value<"));
+  CHECK(contains(xml.document, "</w:sdtContent></w:sdt>"));
+}

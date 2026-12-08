@@ -95,6 +95,11 @@ class Docx {
     document_.add_table(std::move(t));
     return *this;
   }
+  /// `<w:sdt>` — a block content control wrapping paragraphs and tables.
+  Docx& add_content_control(const StructuredDataTag& sdt) {
+    document_.add_child(DocumentChild::of(sdt));
+    return *this;
+  }
   Docx& add_bookmark_start(std::size_t id, const std::string& name) {
     document_.add_bookmark_start(id, name);
     return *this;

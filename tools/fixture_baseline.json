@@ -1,7 +1,7 @@
 {
   "allowed_marker_losses": {
     "alternate content": 3,
-    "content control": 4,
+    "content control": 1,
     "floating image": 1,
     "table": 1,
     "table look": 1,
@@ -11,7 +11,7 @@
   },
   "categories": {
     "alternate content": "the mc:AlternateContent wrapper is replaced by its mc:Choice branch by design; the chosen content is kept",
-    "content control": "w:sdt properties; the content is kept, the control shell is not (phase 5)",
+    "content control": "a block w:sdt in a header part: Header holds paragraphs and tables only, so the control shell has no slot there (the content is kept)",
     "floating image": "the text box in image_in_textbox.docx: its DrawingML choice is a picture, so the image is kept but the box wrapper is not",
     "image": "text-box drawings (no pic:pic to keep) and VML pictures",
     "table": "tables inside word/comments.xml -- Comment holds paragraphs only",

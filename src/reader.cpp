@@ -1923,6 +1923,17 @@ Table parse_table(pugi::xml_node node, const MediaResolver& media) {
 /// parsed rather than dropped. `w:del`/`w:moveFrom` are deliberately *not*
 /// descended into: their content is deleted or moved away, and re-emitting it as
 /// live text would resurrect content the document removed.
+/// `<w:lock w:val="…" />` of a content control.
+SdtLockType sdt_lock_from(const char* value) {
+  if (value == nullptr) {
+    return SdtLockType::Unlocked;
+  }
+  if (std::strcmp(value, "sdtLocked") == 0) return SdtLockType::SdtLocked;
+  if (std::strcmp(value, "contentLocked") == 0) return SdtLockType::ContentLocked;
+  if (std::strcmp(value, "sdtContentLocked") == 0) return SdtLockType::SdtContentLocked;
+  return SdtLockType::Unlocked;
+}
+
 void parse_block_children(pugi::xml_node parent, docx::Document& out,
                           const MediaResolver& media, ParseState& state) {
   for (pugi::xml_node node = parent.first_child(); node; node = node.next_sibling()) {
@@ -1945,7 +1956,37 @@ void parse_block_children(pugi::xml_node parent, docx::Document& out,
       if (id != nullptr) {
         out.add_bookmark_end(static_cast<std::size_t>(std::atoi(id)));
       }
-    } else if (std::strcmp(name, "w:sdt") == 0 || std::strcmp(name, "w:sdtContent") == 0 ||
+    } else if (std::strcmp(name, "w:sdt") == 0) {
+      // A block content control: keep the properties and the content, so the
+      // control survives a save instead of being flattened into its children.
+      StructuredDataTag tag;
+      for (pugi::xml_node child = node.first_child(); child; child = child.next_sibling()) {
+        const char* child_name = child.name();
+        if (std::strcmp(child_name, "w:sdtPr") == 0) {
+          SdtProperties properties;
+          for (pugi::xml_node el = child.first_child(); el; el = el.next_sibling()) {
+            const char* el_name = el.name();
+            if (std::strcmp(el_name, "w:alias") == 0) {
+              if (const char* value = attr(el, "w:val")) properties.alias(value);
+            } else if (std::strcmp(el_name, "w:tag") == 0) {
+              if (const char* value = attr(el, "w:val")) properties.tag(value);
+            } else if (std::strcmp(el_name, "w:id") == 0) {
+              properties.id(static_cast<int>(attr_int(el, "w:val", 0)));
+            } else if (std::strcmp(el_name, "w:lock") == 0) {
+              properties.lock(sdt_lock_from(attr(el, "w:val")));
+            }
+          }
+          tag.properties(properties);
+        } else if (std::strcmp(child_name, "w:sdtContent") == 0) {
+          Document inner;
+          parse_block_children(child, inner, media, state);
+          for (std::size_t i = 0; i < inner.children().size(); ++i) {
+            tag.add_child(inner.children()[i]);
+          }
+        }
+      }
+      out.add_child(DocumentChild::of(tag));
+    } else if (std::strcmp(name, "w:sdtContent") == 0 ||
                std::strcmp(name, "w:ins") == 0 || std::strcmp(name, "w:moveTo") == 0 ||
                std::strcmp(name, "w:customXml") == 0) {
       parse_block_children(node, out, media, state);

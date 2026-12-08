@@ -1,5 +1,7 @@
 #include "docx/document.h"
 
+#include "docx/escape.h"
+
 namespace docx {
 namespace {
 
@@ -51,6 +53,46 @@ const Paragraph& DocumentChild::paragraph() const {
   return paragraph_ ? *paragraph_ : kEmpty;
 }
 
+DocumentChild DocumentChild::of(const StructuredDataTag& sdt) {
+  DocumentChild child(Kind::Sdt);
+  child.sdt_ = std::make_shared<const StructuredDataTag>(sdt);
+  return child;
+}
+
+const StructuredDataTag& DocumentChild::sdt() const {
+  static const StructuredDataTag kEmpty;
+  return sdt_ ? *sdt_ : kEmpty;
+}
+
+void SdtProperties::build_to(xml::EventWriter& w) const {
+  // Schema order: alias, tag, id, lock.
+  if (alias_.has()) {
+    w.start("w:alias").attr("w:val", escape_owned(alias_.get())).end();
+  }
+  if (tag_.has()) {
+    w.start("w:tag").attr("w:val", escape_owned(tag_.get())).end();
+  }
+  if (id_.has()) {
+    w.start("w:id").attr_int("w:val", id_.get()).end();
+  }
+  if (lock_.has()) {
+    w.start("w:lock").attr("w:val", to_string(lock_.get())).end();
+  }
+}
+
+void StructuredDataTag::build_to(xml::EventWriter& w) const {
+  w.start("w:sdt");
+  w.start("w:sdtPr");
+  properties_.build_to(w);
+  w.end();
+  w.start("w:sdtContent");
+  for (std::size_t i = 0; i < children_.size(); ++i) {
+    children_[i].build_to(w);
+  }
+  w.end();
+  w.end();
+}
+
 void DocumentChild::build_to(xml::EventWriter& w) const {
   switch (kind_) {
     case Kind::Paragraph:
@@ -59,6 +101,11 @@ void DocumentChild::build_to(xml::EventWriter& w) const {
     case Kind::Table:
       if (table_) {
         table_->build_to(w);
+      }
+      break;
+    case Kind::Sdt:
+      if (sdt_) {
+        sdt_->build_to(w);
       }
       break;
     case Kind::BookmarkStart:

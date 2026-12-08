@@ -27,9 +27,11 @@ class Footer;
 /// and inlining it here would make every `std::vector` reallocation copy that
 /// much per element. The referenced objects are immutable once inserted, so
 /// sharing keeps ordinary value semantics for users of `Document`.
+class StructuredDataTag;
+
 class DocumentChild {
  public:
-  enum class Kind { Paragraph, Table, BookmarkStart, BookmarkEnd };
+  enum class Kind { Paragraph, Table, BookmarkStart, BookmarkEnd, Sdt };
 
   static DocumentChild of(const Paragraph& p) {
     DocumentChild c(Kind::Paragraph);
@@ -54,6 +56,8 @@ class DocumentChild {
     c.bookmark_name_ = b.name();
     return c;
   }
+  /// `<w:sdt>` wrapping block content.
+  static DocumentChild of(const StructuredDataTag& sdt);
   static DocumentChild of(const BookmarkEnd& b) {
     DocumentChild c(Kind::BookmarkEnd);
     c.bookmark_id_ = b.id();
@@ -62,6 +66,8 @@ class DocumentChild {
 
   Kind kind() const { return kind_; }
   const Paragraph& paragraph() const;
+  /// The wrapped content control; meaningful for `Kind::Sdt`.
+  const StructuredDataTag& sdt() const;
 
   /// In-place construction from a paragraph: lets `Document` emplace children
   /// without an intermediate temporary.
@@ -80,8 +86,87 @@ class DocumentChild {
   Kind kind_;
   std::shared_ptr<const Paragraph> paragraph_;
   std::shared_ptr<const Table> table_;
+  std::shared_ptr<const StructuredDataTag> sdt_;
   std::size_t bookmark_id_ = 0;
   std::string bookmark_name_;
+};
+
+/// `<w:lock w:val="…" />` — whether a content control's content or the control
+/// itself may be edited.
+enum class SdtLockType { Unlocked, SdtLocked, ContentLocked, SdtContentLocked };
+
+inline const char* to_string(SdtLockType v) {
+  switch (v) {
+    case SdtLockType::Unlocked: return "unlocked";
+    case SdtLockType::SdtLocked: return "sdtLocked";
+    case SdtLockType::ContentLocked: return "contentLocked";
+    case SdtLockType::SdtContentLocked: return "sdtContentLocked";
+  }
+  return "unlocked";
+}
+
+/// `<w:sdtPr>` — the properties of a content control.
+class SdtProperties {
+ public:
+  SdtProperties& alias(std::string value) {
+    alias_ = std::move(value);
+    return *this;
+  }
+  SdtProperties& tag(std::string value) {
+    tag_ = std::move(value);
+    return *this;
+  }
+  SdtProperties& id(int value) {
+    id_ = value;
+    return *this;
+  }
+  SdtProperties& lock(SdtLockType value) {
+    lock_ = value;
+    return *this;
+  }
+
+  const Maybe<std::string>& alias() const { return alias_; }
+  const Maybe<std::string>& tag() const { return tag_; }
+  const Maybe<int>& id() const { return id_; }
+  const Maybe<SdtLockType>& lock() const { return lock_; }
+
+  void build_to(xml::EventWriter& w) const;
+
+ private:
+  Maybe<std::string> alias_;
+  Maybe<std::string> tag_;
+  Maybe<int> id_;
+  Maybe<SdtLockType> lock_;
+};
+
+/// `<w:sdt>` — a block content control wrapping paragraphs and tables.
+class StructuredDataTag {
+ public:
+  StructuredDataTag& properties(const SdtProperties& value) {
+    properties_ = value;
+    return *this;
+  }
+  StructuredDataTag& add_paragraph(const Paragraph& paragraph) {
+    children_.push_back(DocumentChild::of(paragraph));
+    return *this;
+  }
+  StructuredDataTag& add_table(const Table& table) {
+    children_.push_back(DocumentChild::of(table));
+    return *this;
+  }
+  StructuredDataTag& add_child(const DocumentChild& child) {
+    children_.push_back(child);
+    return *this;
+  }
+
+  const SdtProperties& properties() const { return properties_; }
+  const std::vector<DocumentChild>& children() const { return children_; }
+
+  void build_to(xml::EventWriter& w) const;
+
+ private:
+  SdtProperties properties_;
+  std::vector<DocumentChild> children_;
 };
 
 /// `<w:document …><w:body>…</w:body></w:document>` — the main part.
@@ -97,6 +182,7 @@ class Document : public BuildXML {
     children_.emplace_back(std::move(p));
     return *this;
   }
+
   Document& add_table(const Table& t) {
     children_.push_back(DocumentChild::of(t));
     return *this;

@@ -8,7 +8,8 @@ set(DOCX_TEST_SOURCES
   package_parts_test.cpp
   drawing_test.cpp
   docx_test.cpp
-  reader_test.cpp)
+  reader_test.cpp
+  kitchen_sink_test.cpp)
 
 add_executable(docx_tests ${DOCX_TEST_SOURCES})
 

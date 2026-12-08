@@ -288,9 +288,11 @@ ctest --test-dir build -V
 `tests/` is doctest-based, one file per module (`run_test.cpp`,
 `paragraph_test.cpp`, `table_test.cpp`, `styles_test.cpp`, `numbering_test.cpp`,
 `package_parts_test.cpp`, `drawing_test.cpp`, `docx_test.cpp`,
-`reader_test.cpp`). The suite covers ~260 cases / ~580 assertions; the writer
-tests assert the same literal XML strings as the upstream Rust tests, and the
-reader tests are round trips through the package.
+`reader_test.cpp`, plus `kitchen_sink_test.cpp`, which builds one document using
+every supported feature and checks it reads back unchanged). The suite covers
+~270 cases / ~640 assertions; the writer tests assert the same literal XML
+strings as the upstream Rust tests, and the reader tests are round trips through
+the package.
 
 CI runs the build and the suite on Linux (gcc and clang), macOS (clang) and Windows (MSVC), generates the example documents and validates them with python-docx, and builds the Rust reference benchmark — see [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 
@@ -328,19 +330,21 @@ size/margin/orientation, title page, columns, doc grid), tables (rows, cells,
 widths, borders, margins, merges, shading), style definitions including table
 styles, numbering (abstract numbering, levels, overrides), headers and footers,
 bookmarks, hyperlinks, inline and floating images, comments, footnotes, tracked changes
-(`w:ins`/`w:del` with their id, author and date), fields (complex `fldChar`
-sequences and `fldSimple`, with their instruction and cached result), and
-core/app/custom document properties.
+(`w:ins`/`w:del` with their id, author and date), block content controls
+(`w:sdt` with alias, tag, id and lock), fields (complex `fldChar`
+sequences and `fldSimple`, with their instruction and cached result), block
+content controls (`w:sdt` with alias, tag, id and lock), and core/app/custom
+document properties.
 
 **Reading** — the same set, plus the package relationships needed to reconnect
 hyperlinks and images.
 
-Not ported yet: structured data tags (content
-controls — the reader descends into `w:sdt` to keep the content, but the control
-itself is not modelled), custom XML items, charts, the `commentsExtended` part,
-and revision markers that sit on paragraph properties rather than on content
-(`<w:numPr><w:ins/></w:numPr>` marks an inserted paragraph mark; that has no model
-counterpart).
+Not ported yet: custom XML items, charts, the `commentsExtended` part, content
+controls inside a header or footer (the `Header`/`Footer` model holds paragraphs
+and tables, so the control shell has no slot there even though its content is
+kept), and revision markers that sit on paragraph properties rather than on
+content (`<w:numPr><w:ins/></w:numPr>` marks an inserted paragraph mark; that has
+no model counterpart).
 
 Text boxes, shapes and legacy VML use a preserve-what-you-cannot-model rule: a
 DrawingML text box or shape is captured verbatim and re-emitted unchanged, a VML
