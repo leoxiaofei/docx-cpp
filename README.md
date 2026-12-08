@@ -337,10 +337,16 @@ hyperlinks and images.
 
 Not ported yet: structured data tags (content
 controls — the reader descends into `w:sdt` to keep the content, but the control
-itself is not modelled), custom XML items, text boxes, shapes and charts, VML
-(`w:pict`) drawings, the `commentsExtended` part, and revision markers that
-sit on paragraph properties rather than on content (`<w:numPr><w:ins/></w:numPr>`
-marks an inserted paragraph mark; that has no model counterpart).
+itself is not modelled), custom XML items, charts, the `commentsExtended` part,
+and revision markers that sit on paragraph properties rather than on content
+(`<w:numPr><w:ins/></w:numPr>` marks an inserted paragraph mark; that has no model
+counterpart).
+
+Text boxes, shapes and legacy VML use a preserve-what-you-cannot-model rule: a
+DrawingML text box or shape is captured verbatim and re-emitted unchanged, a VML
+`v:imagedata` becomes a normal picture so the image and its media part survive,
+and `mc:AlternateContent` is read from its `mc:Choice` branch - the `mc:Fallback`
+is the same content in legacy form, so reading both would draw everything twice.
 
 On the reading side specifically, tables are reconstructed from `tblPr` /
 `trPr` / `tcPr` (style, width, alignment, layout, borders, margins, indent,

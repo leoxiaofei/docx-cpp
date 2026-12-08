@@ -34,6 +34,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -129,6 +130,14 @@ bool toggle_value_from(const char* value) {
 
 /// Character data of an element. pugixml has already decoded the entities, and
 /// the model constructors (`Text`, `Style::name`, ...) escape them again.
+/// Serialize an element back to text, so a construct the model does not
+/// represent can be re-emitted unchanged. `format_raw` keeps it on one line and
+/// pugixml re-escapes text and attributes correctly.
+std::string serialize_node(pugi::xml_node node) {
+  std::ostringstream stream;
+  node.print(stream, "", pugi::format_raw | pugi::format_no_declaration);
+  return stream.str();
+}
 std::string text_of(pugi::xml_node node) { return node.text().get(); }
 
 /// Parse a whole part, naming it in the error when the XML is broken.
@@ -645,6 +654,63 @@ AnchorInfo parse_anchor(pugi::xml_node anchor) {
   return info;
 }
 
+/// Whether this drawing *is* a picture.
+///
+/// Decided by the `a:graphicData` URI rather than by "does a `pic:pic` exist
+/// somewhere below": a text box drawing contains further drawings (the pictures
+/// inside the box), and mistaking one of those for the box's own picture puts it
+/// in the wrong place and loses the box.
+/// The `a:graphicData` that a `wp:inline`/`wp:anchor` owns.
+///
+/// Follows the schema path (`wp:*` -> `a:graphic` -> `a:graphicData`) instead of
+/// searching descendants: a text box contains further drawings, and a plain
+/// descendant search finds one of those instead of the box graphic itself.
+pugi::xml_node graphic_data_of(pugi::xml_node container) {
+  for (pugi::xml_node child = container.first_child(); child; child = child.next_sibling()) {
+    if (std::strcmp(child.name(), "a:graphic") != 0) {
+      continue;
+    }
+    for (pugi::xml_node node = child.first_child(); node; node = node.next_sibling()) {
+      if (std::strcmp(node.name(), "a:graphicData") == 0) {
+        return node;
+      }
+    }
+  }
+  return pugi::xml_node();
+}
+
+bool drawing_is_picture(pugi::xml_node container) {
+  const pugi::xml_node graphic_data = graphic_data_of(container);
+  if (!graphic_data) {
+    return false;
+  }
+  const char* uri = attr(graphic_data, "uri");
+  return uri != nullptr && std::strstr(uri, "/picture") != nullptr;
+}
+
+/// The `pic:pic` a picture drawing contains.
+pugi::xml_node drawing_picture(pugi::xml_node container) {
+  if (!drawing_is_picture(container)) {
+    return pugi::xml_node();
+  }
+  const pugi::xml_node graphic_data = graphic_data_of(container);
+  for (pugi::xml_node child = graphic_data.first_child(); child; child = child.next_sibling()) {
+    if (std::strcmp(child.name(), "pic:pic") == 0) {
+      return child;
+    }
+  }
+  return pugi::xml_node();
+}
+
+/// The `wp:inline` or `wp:anchor` a `<w:drawing>` wraps.
+pugi::xml_node drawing_container(pugi::xml_node drawing) {
+  const pugi::xml_node inline_node = find_descendant(drawing, "wp:inline");
+  if (inline_node) {
+    return inline_node;
+  }
+  return find_descendant(drawing, "wp:anchor");
+}
+
 /// `<w:drawing>` -> picture. Handles both `<wp:inline>` and `<wp:anchor>`.
 ///
 /// Everything unresolvable - no inline/anchor, no `pic:pic`, no `r:embed`, a
@@ -664,7 +730,7 @@ InlinePicture parse_inline_picture(pugi::xml_node drawing, const MediaResolver& 
   if (!inline_node) {
     return picture;
   }
-  const pugi::xml_node picture_node = find_descendant(inline_node, "pic:pic");
+  const pugi::xml_node picture_node = drawing_picture(inline_node);
   if (!picture_node) {
     return picture;
   }
@@ -814,10 +880,45 @@ void parse_run_property(pugi::xml_node rpr, RunProperty& property) {
 /// Parse a run's inline children. `w:commentRangeStart`, `w:commentRangeEnd` and
 /// `w:footnoteReference` live inside runs in this model (docx-rs puts them in
 /// `RunChild`), which is where the writer emits them.
-void parse_run(pugi::xml_node rnode, const MediaResolver& media, Run& run) {
-  RunProperty property;
-  bool has_property = false;
-  for (pugi::xml_node el = rnode.first_child(); el; el = el.next_sibling()) {
+/// VML carries its size in a CSS-like `style` attribute
+/// (`width:163pt;height:115pt`). Returns false when no usable size is present.
+bool parse_vml_extent(pugi::xml_node pict, std::uint32_t& width, std::uint32_t& height) {
+  const pugi::xml_node shape = find_descendant(pict, "v:shape");
+  const char* style = shape ? attr(shape, "style") : nullptr;
+  if (style == nullptr) {
+    return false;
+  }
+  const std::string text(style);
+  bool have_width = false;
+  bool have_height = false;
+  std::size_t at = text.find("width:");
+  if (at != std::string::npos) {
+    char* end = nullptr;
+    const double points = std::strtod(text.c_str() + at + 6, &end);
+    if (end != nullptr && (*end == 'p' || *end == 'P') && points > 0) {
+      width = static_cast<std::uint32_t>(points * 12700.0);  // 1 pt = 12700 EMU
+      have_width = true;
+    }
+  }
+  at = text.find("height:");
+  if (at != std::string::npos) {
+    char* end = nullptr;
+    const double points = std::strtod(text.c_str() + at + 7, &end);
+    if (end != nullptr && (*end == 'p' || *end == 'P') && points > 0) {
+      height = static_cast<std::uint32_t>(points * 12700.0);
+      have_height = true;
+    }
+  }
+  return have_width && have_height;
+}
+
+/// One child element of `<w:r>`.
+///
+/// Kept separate from `parse_run` so a branch that wraps another element
+/// (`mc:AlternateContent`) can re-dispatch into it instead of duplicating the
+/// whole chain.
+void parse_run_element(pugi::xml_node el, const MediaResolver& media, Run& run,
+                       RunProperty& property, bool& has_property) {
     const char* name = el.name();
     if (std::strcmp(name, "w:rPr") == 0) {
       parse_run_property(el, property);
@@ -876,6 +977,42 @@ void parse_run(pugi::xml_node rnode, const MediaResolver& media, Run& run) {
           pic.anchor(picture.anchor);
         }
         run.add_image(pic);
+      } else if (!drawing_is_picture(drawing_container(el))) {
+        // A DrawingML shape or text box (`wps:wsp`), not a picture: there is no
+        // model for it, so the element is kept verbatim instead of dropped.
+        run.add_raw(serialize_node(el));
+      }
+    } else if (std::strcmp(name, "w:pict") == 0) {
+      // Legacy VML. A `<v:imagedata>` reference becomes a normal picture so the
+      // image (and its media part) survives; anything else -- a text box, a
+      // shape -- is kept verbatim, because VML has no model here.
+      const pugi::xml_node imagedata = find_descendant(el, "v:imagedata");
+      const char* vml_rid = imagedata ? attr(imagedata, "r:id") : nullptr;
+      std::string vml_data;
+      if (vml_rid != nullptr && read_media_bytes(media, vml_rid, vml_data)) {
+        Pic pic(vml_rid, vml_data);
+        std::uint32_t width = 0;
+        std::uint32_t height = 0;
+        if (parse_vml_extent(el, width, height)) {
+          pic.size(width, height);
+        } else {
+          pic.size(9525, 9525);  // 1 px at 96 dpi when the style gives no size
+        }
+        run.add_image(pic);
+      } else {
+        run.add_raw(serialize_node(el));
+      }
+    } else if (std::strcmp(name, "mc:AlternateContent") == 0) {
+      // The `Choice` branch is the modern form of the same content and the
+      // `Fallback` is its legacy duplicate, so only the Choice is read. Turning
+      // the fallback into a picture as well would draw everything twice.
+      for (pugi::xml_node choice = el.first_child(); choice; choice = choice.next_sibling()) {
+        if (std::strcmp(choice.name(), "mc:Choice") != 0) {
+          continue;
+        }
+        for (pugi::xml_node child = choice.first_child(); child; child = child.next_sibling()) {
+          parse_run_element(child, media, run, property, has_property);
+        }
       }
     } else if (std::strcmp(name, "w:commentRangeStart") == 0) {
       run.add_comment_range_start(static_cast<std::size_t>(attr_int(el, "w:id")));
@@ -889,8 +1026,13 @@ void parse_run(pugi::xml_node rnode, const MediaResolver& media, Run& run) {
         run.add_footnote_reference(static_cast<std::size_t>(id));
       }
     }
-    // Floating (`wp:anchor`) drawings, field instructions without a `w:t`,
-    // `w:object`, ... have no model counterpart and are skipped.
+}
+
+void parse_run(pugi::xml_node rnode, const MediaResolver& media, Run& run) {
+  RunProperty property;
+  bool has_property = false;
+  for (pugi::xml_node el = rnode.first_child(); el; el = el.next_sibling()) {
+    parse_run_element(el, media, run, property, has_property);
   }
   if (has_property) {
     run.set_property(property);

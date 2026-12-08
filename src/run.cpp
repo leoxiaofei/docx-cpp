@@ -423,6 +423,10 @@ void RunChild::build_to(xml::EventWriter& w) const {
       }
       w.end();
       break;
+    case Kind::Raw:
+      // Bytes captured from the source document, re-emitted unchanged.
+      w.text(raw_);
+      break;
     case Kind::Drawing:
       if (drawing_) {
         drawing_->build_to(w);

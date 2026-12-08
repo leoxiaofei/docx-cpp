@@ -939,6 +939,52 @@ TEST_CASE("reader: a floating picture survives with its position and wrap mode")
   CHECK(contains(xml.document_rels, "media/image1.png"));
 }
 
+TEST_CASE("reader: a VML text box is kept verbatim") {
+  const std::string body =
+      "<w:p><w:r><w:pict><v:shape id=\"box1\" style=\"width:100pt;height:50pt\">"
+      "<v:textbox><w:txbxContent><w:p><w:r><w:t>inside</w:t></w:r></w:p>"
+      "</w:txbxContent></v:textbox></v:shape></w:pict></w:r></w:p>";
+
+  docx::Docx base;
+  base.add_paragraph(docx::Paragraph().add_run(docx::Run().add_text("anchor")));
+
+  const std::string document =
+      "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+      "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\""
+      " xmlns:v=\"urn:schemas-microsoft-com:vml\">"
+      "<w:body>" + body + "</w:body></w:document>";
+
+  docx::Docx round =
+      docx::read_docx(to_bytes(with_part(base.pack_to_string(), "word/document.xml", document)));
+  const std::string rebuilt = round.build().document;
+
+  CHECK(contains(rebuilt, "<w:pict>"));
+  CHECK(contains(rebuilt, "v:textbox"));
+  CHECK(contains(rebuilt, "inside"));
+}
+
+TEST_CASE("reader: an AlternateContent choice is read and the fallback skipped") {
+  const std::string body =
+      "<w:p><w:r><mc:AlternateContent xmlns:mc=\"http://schemas.openxmlformats.org/"
+      "markup-compatibility/2006\"><mc:Choice Requires=\"wps\"><w:t>chosen</w:t></mc:Choice>"
+      "<mc:Fallback><w:t>legacy</w:t></mc:Fallback></mc:AlternateContent></w:r></w:p>";
+
+  docx::Docx base;
+  base.add_paragraph(docx::Paragraph().add_run(docx::Run().add_text("anchor")));
+
+  const std::string document =
+      "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+      "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+      "<w:body>" + body + "</w:body></w:document>";
+
+  docx::Docx round =
+      docx::read_docx(to_bytes(with_part(base.pack_to_string(), "word/document.xml", document)));
+  const std::string rebuilt = round.build().document;
+
+  CHECK(contains(rebuilt, ">chosen<"));
+  CHECK(!contains(rebuilt, "legacy"));
+}
+
 TEST_CASE("reader: rejects a package without word/document.xml") {
   docx::ZipWriter zip = docx::ZipWriter::create_memory();
   zip.add_file("hello.txt", "not a docx");

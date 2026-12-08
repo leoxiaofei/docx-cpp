@@ -238,6 +238,7 @@ class RunChild {
     InstrText,
     FieldChar,
     Drawing,
+    Raw,
     CommentStart,
     CommentEnd,
     FootnoteReference,
@@ -270,6 +271,13 @@ class RunChild {
   static RunChild make_instr_text(std::string instruction) {
     RunChild c(Kind::InstrText);
     c.instr_ = escape(instruction);
+    return c;
+  }
+  /// Verbatim XML for an element the model does not represent (VML `<w:pict>`,
+  /// a DrawingML text box, ...). Re-emitted exactly as it was read.
+  static RunChild make_raw(std::string xml) {
+    RunChild c(Kind::Raw);
+    c.raw_ = std::move(xml);
     return c;
   }
   /// `<w:fldChar w:fldCharType="…" />` — one step of a complex field.
@@ -319,6 +327,7 @@ class RunChild {
   std::size_t mark_id_ = 0;
   FieldCharType field_char_type_ = FieldCharType::Begin;
   bool field_char_dirty_ = false;
+  std::string raw_;
 };
 
 /// docx-rs strips newlines in `Run::add_text` before escaping the text
@@ -400,6 +409,11 @@ class Run {
   /// One step of a complex field (`begin` / `separate` / `end`).
   Run& add_field_char(FieldCharType type, bool dirty = false) {
     children_.push_back(RunChild::make_field_char(type, dirty));
+    return *this;
+  }
+  /// Keep an element verbatim because the model has no representation for it.
+  Run& add_raw(const std::string& xml) {
+    children_.push_back(RunChild::make_raw(xml));
     return *this;
   }
   /// `<w:drawing>` with an inline picture, like docx-rs `Run::add_image`.

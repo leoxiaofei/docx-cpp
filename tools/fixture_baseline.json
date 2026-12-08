@@ -2,24 +2,23 @@
   "allowed_marker_losses": {
     "alternate content": 3,
     "content control": 4,
-    "floating image": 2,
-    "image": 2,
+    "floating image": 1,
     "table": 1,
     "table look": 1,
-    "text box / shape": 2,
+    "text box / shape": 1,
     "tracked insert": 1,
     "vml pict": 4
   },
   "categories": {
-    "alternate content": "mc:AlternateContent fallbacks (roadmap phase 6)",
+    "alternate content": "the mc:AlternateContent wrapper is replaced by its mc:Choice branch by design; the chosen content is kept",
     "content control": "w:sdt properties; the content is kept, the control shell is not (phase 5)",
-    "floating image": "a floating picture whose drawing is a text box / shape, not a pic:pic",
+    "floating image": "the text box in image_in_textbox.docx: its DrawingML choice is a picture, so the image is kept but the box wrapper is not",
     "image": "text-box drawings (no pic:pic to keep) and VML pictures",
     "table": "tables inside word/comments.xml -- Comment holds paragraphs only",
     "table look": "w:tblLook inside a comment table (same limitation as above)",
-    "text box / shape": "w:txbxContent and wps:wsp (roadmap phase 6)",
+    "text box / shape": "same fixture: a wps:wsp whose graphicData is a picture, so the shape shell is dropped",
     "tracked insert": "a revision marker on the paragraph properties (<w:numPr><w:ins/></w:numPr>), not on content",
-    "vml pict": "legacy VML shapes and text boxes (roadmap phase 6)"
+    "vml pict": "VML is not modelled: an imagedata converts to a picture (2 fixtures), a fallback duplicate of AlternateContent is skipped by design (1), and numbering picture bullets live in numbering.xml (1)"
   },
   "note": [
     "Known content losses when a fixture is read and written again, per marker.",

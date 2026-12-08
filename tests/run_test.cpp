@@ -482,3 +482,10 @@ TEST_CASE("shading::build") {
   const docx::Shading shading("clear", "auto", "FFFFFF");
   CHECK(build(shading) == "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"FFFFFF\" />");
 }
+
+TEST_CASE("run: raw xml is re-emitted verbatim") {
+  docx::Run run;
+  run.add_raw("<w:pict><v:shape id=\"x\" /></w:pict>");
+  const std::string xml = build(run);
+  CHECK(xml.find("<w:pict><v:shape id=\"x\" /></w:pict>") != std::string::npos);
+}
