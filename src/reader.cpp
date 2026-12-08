@@ -753,6 +753,9 @@ void parse_run(pugi::xml_node rnode, const MediaResolver& media, Run& run) {
       run.add_soft_hyphen();
     } else if (std::strcmp(name, "w:instrText") == 0) {
       run.add_instr_text(text_of(el));
+    } else if (std::strcmp(name, "w:delText") == 0) {
+      // Text of a run inside `<w:del>`; keeps the tracked deletion intact.
+      run.add_delete_text(Text(text_of(el)));
     } else if (std::strcmp(name, "w:drawing") == 0) {
       // `Run::add_image` is the only drawing form the model has; an inline
       // picture whose media part cannot be resolved is dropped, not an error.
@@ -1001,6 +1004,48 @@ void parse_hyperlink(pugi::xml_node node, const MediaResolver& media,
 // Paragraphs
 // ---------------------------------------------------------------------------
 
+/// Runs inside a `<w:del>`: their text is `w:delText`, which `parse_run` maps to
+/// `Run::add_delete_text`.
+void parse_delete_runs(pugi::xml_node node, const MediaResolver& media, Delete& deletion) {
+  for (pugi::xml_node el = node.first_child(); el; el = el.next_sibling()) {
+    if (std::strcmp(el.name(), "w:r") == 0) {
+      Run run;
+      parse_run(el, media, run);
+      deletion.add_run(run);
+    }
+  }
+}
+
+void parse_insert_children(pugi::xml_node node, const MediaResolver& media, Insert& insert);
+
+/// Children of `<w:ins>`: runs, and the `<w:del>` that Word nests inside it when
+/// text was inserted and then deleted before the change was accepted.
+void parse_insert_children(pugi::xml_node node, const MediaResolver& media, Insert& insert) {
+  for (pugi::xml_node el = node.first_child(); el; el = el.next_sibling()) {
+    const char* name = el.name();
+    if (std::strcmp(name, "w:r") == 0) {
+      Run run;
+      parse_run(el, media, run);
+      insert.add_run(run);
+    } else if (std::strcmp(name, "w:del") == 0) {
+      Delete deletion;
+      if (const char* id = attr(el, "w:id")) deletion.id(id);
+      if (const char* author = attr(el, "w:author")) deletion.author(author);
+      if (const char* date = attr(el, "w:date")) deletion.date(date);
+      parse_delete_runs(el, media, deletion);
+      insert.add_delete(deletion);
+    } else if (std::strcmp(name, "w:ins") == 0) {
+      // `<w:ins>` inside `<w:ins>` has no model counterpart; flatten the inner
+      // children into the outer insertion so no content is lost.
+      Insert nested;
+      parse_insert_children(el, media, nested);
+      for (std::size_t i = 0; i < nested.children().size(); ++i) {
+        insert.add_child(nested.children()[i]);
+      }
+    }
+  }
+}
+
 Paragraph parse_paragraph(pugi::xml_node pnode, const MediaResolver& media) {
   Paragraph paragraph;
   const char* para_id = attr(pnode, "w14:paraId");
@@ -1028,6 +1073,20 @@ Paragraph parse_paragraph(pugi::xml_node pnode, const MediaResolver& media) {
       Run run;
       parse_run(el, media, run);
       paragraph.add_run(std::move(run));
+    } else if (std::strcmp(name, "w:ins") == 0) {
+      Insert insert;
+      if (const char* id = attr(el, "w:id")) insert.id(id);
+      if (const char* author = attr(el, "w:author")) insert.author(author);
+      if (const char* date = attr(el, "w:date")) insert.date(date);
+      parse_insert_children(el, media, insert);
+      paragraph.add_insert(std::move(insert));
+    } else if (std::strcmp(name, "w:del") == 0) {
+      Delete deletion;
+      if (const char* id = attr(el, "w:id")) deletion.id(id);
+      if (const char* author = attr(el, "w:author")) deletion.author(author);
+      if (const char* date = attr(el, "w:date")) deletion.date(date);
+      parse_delete_runs(el, media, deletion);
+      paragraph.add_delete(std::move(deletion));
     } else if (std::strcmp(name, "w:hyperlink") == 0) {
       parse_hyperlink(el, media, paragraph);
     } else if (std::strcmp(name, "w:bookmarkStart") == 0) {

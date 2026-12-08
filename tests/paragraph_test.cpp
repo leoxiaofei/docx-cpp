@@ -388,3 +388,61 @@ TEST_CASE("paragraph: child kinds and copies") {
   Paragraph moved = std::move(copy);
   CHECK(moved.children().size() == 5);
 }
+
+// ---------------------------------------------------------------------------
+// Tracked changes
+// ---------------------------------------------------------------------------
+
+TEST_CASE("paragraph: a tracked insertion wraps its runs in w:ins") {
+  docx::Insert insert;
+  insert.id("1").author("alice").date("2021-01-01T00:00:00Z");
+  insert.add_run(docx::Run().add_text("new"));
+
+  docx::Paragraph paragraph;
+  paragraph.add_insert(insert);
+
+  const std::string expected =
+      "<w:p w14:paraId=\"12345678\"><w:pPr><w:rPr /></w:pPr>"
+      "<w:ins w:id=\"1\" w:author=\"alice\" w:date=\"2021-01-01T00:00:00Z\">"
+      "<w:r><w:rPr /><w:t xml:space=\"preserve\">new</w:t></w:r></w:ins></w:p>";
+  CHECK(xml_of(paragraph) == expected);
+}
+
+TEST_CASE("paragraph: a tracked deletion writes w:delText, not w:t") {
+  docx::Delete deletion;
+  deletion.id("2").author("bob").date("2021-02-02T00:00:00Z");
+  deletion.add_text("gone");
+
+  docx::Paragraph paragraph;
+  paragraph.add_delete(deletion);
+
+  const std::string expected =
+      "<w:p w14:paraId=\"12345678\"><w:pPr><w:rPr /></w:pPr>"
+      "<w:del w:id=\"2\" w:author=\"bob\" w:date=\"2021-02-02T00:00:00Z\">"
+      "<w:r><w:rPr /><w:delText xml:space=\"preserve\">gone</w:delText></w:r></w:del></w:p>";
+  CHECK(xml_of(paragraph) == expected);
+}
+
+TEST_CASE("paragraph: a deletion nested inside an insertion is preserved") {
+  docx::Delete deletion;
+  deletion.id("2").author("bob").date("2021-02-02T00:00:00Z");
+  deletion.add_text("gone");
+
+  docx::Insert insert;
+  insert.id("1").author("alice").date("2021-01-01T00:00:00Z");
+  insert.add_run(docx::Run().add_text("kept"));
+  insert.add_delete(deletion);
+
+  docx::Paragraph paragraph;
+  paragraph.add_insert(insert);
+
+  const std::string xml = xml_of(paragraph);
+  const std::size_t ins = xml.find("<w:ins ");
+  const std::size_t del = xml.find("<w:del ");
+  CHECK(ins != std::string::npos);
+  CHECK(del != std::string::npos);
+  CHECK(ins < del);
+  CHECK(xml.find(">kept<") != std::string::npos);
+  CHECK(xml.find(">gone<") != std::string::npos);
+  CHECK(xml.find("</w:del></w:ins>") != std::string::npos);
+}

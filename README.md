@@ -288,7 +288,7 @@ ctest --test-dir build -V
 `tests/` is doctest-based, one file per module (`run_test.cpp`,
 `paragraph_test.cpp`, `table_test.cpp`, `styles_test.cpp`, `numbering_test.cpp`,
 `package_parts_test.cpp`, `drawing_test.cpp`, `docx_test.cpp`,
-`reader_test.cpp`). The suite covers ~250 cases / ~520 assertions; the writer
+`reader_test.cpp`). The suite covers ~250 cases / ~530 assertions; the writer
 tests assert the same literal XML strings as the upstream Rust tests, and the
 reader tests are round trips through the package.
 
@@ -327,8 +327,9 @@ line spacing, tabs, styles, numbering references), section properties (page
 size/margin/orientation, title page, columns, doc grid), tables (rows, cells,
 widths, borders, margins, merges, shading), style definitions including table
 styles, numbering (abstract numbering, levels, overrides), headers and footers,
-bookmarks, hyperlinks, inline images, comments, footnotes, core/app/custom
-document properties.
+bookmarks, hyperlinks, inline images, comments, footnotes, tracked changes
+(`w:ins`/`w:del` with their id, author and date), core/app/custom document
+properties.
 
 **Reading** — the same set, plus the package relationships needed to reconnect
 hyperlinks and images.
@@ -336,9 +337,9 @@ hyperlinks and images.
 Not ported yet: table-of-contents fields, structured data tags (content
 controls — the reader descends into `w:sdt` to keep the content, but the control
 itself is not modelled), custom XML items, floating/anchored drawings, text
-boxes, shapes and charts, the `commentsExtended` part, and tracked-change
-semantics (the reader keeps inserted text and skips deleted text rather than
-recording either).
+boxes, shapes and charts, the `commentsExtended` part, and revision markers that
+sit on paragraph properties rather than on content (`<w:numPr><w:ins/></w:numPr>`
+marks an inserted paragraph mark; that has no model counterpart).
 
 On the reading side specifically, tables are reconstructed from `tblPr` /
 `trPr` / `tcPr` (style, width, alignment, layout, borders, margins, indent,
@@ -346,8 +347,11 @@ position, `gridSpan`, `vMerge`, `vAlign`, `textDirection`, shading, row height,
 `cantSplit`, `tblHeader`) with their paragraphs parsed like body content, and
 **nested tables** are kept as ordered cell children. Block wrappers
 (`w:sdt`/`w:sdtContent`, `w:ins`, `w:moveTo`, `w:customXml`) are descended into;
-`w:del`/`w:moveFrom` are skipped, because re-emitting removed content as live
-text would be worse than dropping it. A `sectPr` inside `w:pPr` (a section break)
+`w:del`/`w:moveFrom` are descended into only where the model can represent them:
+inside a paragraph a `<w:ins>`/`<w:del>` becomes a tracked change (keeping id,
+author and date, with `w:delText` for deleted text), while a block-level
+`<w:del>` wrapping whole paragraphs is still skipped, because re-emitting removed
+content as live text would be worse than dropping it. A `sectPr` inside `w:pPr` (a section break)
 is read onto the paragraph, `word/settings.xml`, `docProps/core.xml` and
 `docProps/custom.xml` are read back, and values that the writer emits into
 attributes are re-escaped so a round trip cannot produce malformed XML.

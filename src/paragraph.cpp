@@ -366,6 +366,12 @@ ParagraphChild::ParagraphChild(const ParagraphChild& other)
   if (other.bookmark_end_) {
     bookmark_end_.reset(new BookmarkEnd(*other.bookmark_end_));
   }
+  if (other.insert_) {
+    insert_.reset(new Insert(*other.insert_));
+  }
+  if (other.delete_) {
+    delete_.reset(new Delete(*other.delete_));
+  }
 }
 
 ParagraphChild& ParagraphChild::operator=(const ParagraphChild& other) {
@@ -394,6 +400,16 @@ void ParagraphChild::build_to(xml::EventWriter& w) const {
     case Kind::Hyperlink:
       if (hyperlink_) {
         hyperlink_->build_to(w);
+      }
+      break;
+    case Kind::Insert:
+      if (insert_) {
+        insert_->build_to(w);
+      }
+      break;
+    case Kind::Delete:
+      if (delete_) {
+        delete_->build_to(w);
       }
       break;
     case Kind::BookmarkStart:
@@ -542,6 +558,88 @@ void Paragraph::build_to(xml::EventWriter& w) const {
     children_[i].build_to(w);
   }
   w.end();
+}
+
+// ---------------------------------------------------------------------------
+// Tracked changes
+// ---------------------------------------------------------------------------
+
+ParagraphChild ParagraphChild::of(const Insert& insert) {
+  ParagraphChild child(Kind::Insert);
+  child.insert_.reset(new Insert(insert));
+  return child;
+}
+
+ParagraphChild ParagraphChild::of(const Delete& deletion) {
+  ParagraphChild child(Kind::Delete);
+  child.delete_.reset(new Delete(deletion));
+  return child;
+}
+
+const Insert& ParagraphChild::insert() const {
+  static const Insert kEmpty;
+  return insert_ ? *insert_ : kEmpty;
+}
+
+const Delete& ParagraphChild::deletion() const {
+  static const Delete kEmpty;
+  return delete_ ? *delete_ : kEmpty;
+}
+
+Insert::Insert(const Run& run) { children_.push_back(ParagraphChild::of(run)); }
+
+Insert& Insert::add_run(const Run& run) {
+  children_.push_back(ParagraphChild::of(run));
+  return *this;
+}
+
+Insert& Insert::add_delete(const Delete& deletion) {
+  children_.push_back(ParagraphChild::of(deletion));
+  return *this;
+}
+
+void Insert::build_to(xml::EventWriter& w) const {
+  // Attribute order matches docx-rs `open_insert`: id, author, date.
+  w.start("w:ins");
+  if (!id_.empty()) {
+    w.attr("w:id", id_);
+  }
+  w.attr("w:author", author_);
+  w.attr("w:date", date_);
+  for (std::size_t i = 0; i < children_.size(); ++i) {
+    children_[i].build_to(w);
+  }
+  w.end();
+}
+
+Delete& Delete::add_text(const std::string& text) {
+  Run run;
+  run.add_delete_text(text);
+  children_.push_back(run);
+  return *this;
+}
+
+void Delete::build_to(xml::EventWriter& w) const {
+  w.start("w:del");
+  if (!id_.empty()) {
+    w.attr("w:id", id_);
+  }
+  w.attr("w:author", author_);
+  w.attr("w:date", date_);
+  for (std::size_t i = 0; i < children_.size(); ++i) {
+    children_[i].build_to(w);
+  }
+  w.end();
+}
+
+Paragraph& Paragraph::add_insert(Insert insert) {
+  children_.push_back(ParagraphChild::of(insert));
+  return *this;
+}
+
+Paragraph& Paragraph::add_delete(Delete deletion) {
+  children_.push_back(ParagraphChild::of(deletion));
+  return *this;
 }
 
 }  // namespace docx

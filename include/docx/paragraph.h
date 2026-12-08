@@ -206,6 +206,8 @@ class ParagraphProperty {
 // Paragraph children
 // ---------------------------------------------------------------------------
 class Hyperlink;
+class Insert;
+class Delete;
 
 /// One block child of a paragraph.
 ///
@@ -215,7 +217,7 @@ class Hyperlink;
 /// owns its own hyperlinks.
 class ParagraphChild {
  public:
-  enum class Kind { Run, Hyperlink, BookmarkStart, BookmarkEnd };
+  enum class Kind { Run, Hyperlink, BookmarkStart, BookmarkEnd, Insert, Delete };
 
   /// In-place construction from a run (lets containers emplace instead of copy).
   explicit ParagraphChild(Run&& run) : kind_(Kind::Run), run_(std::move(run)) {}
@@ -224,6 +226,9 @@ class ParagraphChild {
   static ParagraphChild of(Hyperlink link);
   static ParagraphChild of(BookmarkStart bm);
   static ParagraphChild of(BookmarkEnd bm);
+  /// `<w:ins>` / `<w:del>` — a tracked insertion or deletion.
+  static ParagraphChild of(const Insert& insert);
+  static ParagraphChild of(const Delete& deletion);
 
   ParagraphChild(const ParagraphChild& other);
   ParagraphChild& operator=(const ParagraphChild& other);
@@ -235,6 +240,9 @@ class ParagraphChild {
   const Run& run() const { return run_; }
   /// The wrapped hyperlink; meaningful only when `kind() == Kind::Hyperlink`.
   const Hyperlink& hyperlink() const;
+  /// The wrapped revision; meaningful for `Kind::Insert` / `Kind::Delete`.
+  const Insert& insert() const;
+  const Delete& deletion() const;
 
   void build_to(xml::EventWriter& w) const;
 
@@ -246,6 +254,8 @@ class ParagraphChild {
   std::shared_ptr<Hyperlink> hyperlink_;
   std::shared_ptr<BookmarkStart> bookmark_start_;
   std::shared_ptr<BookmarkEnd> bookmark_end_;
+  std::shared_ptr<Insert> insert_;
+  std::shared_ptr<Delete> delete_;
 };
 
 // ---------------------------------------------------------------------------
@@ -286,6 +296,97 @@ class Hyperlink {
 };
 
 // ---------------------------------------------------------------------------
+// Tracked changes
+// ---------------------------------------------------------------------------
+
+/// `<w:del w:id="…" w:author="…" w:date="…">` — a tracked deletion.
+///
+/// It wraps the runs whose text is written as `<w:delText>`; `Delete::add_text`
+/// takes care of that so callers do not have to know the distinction.
+class Delete {
+ public:
+  Delete() = default;
+  explicit Delete(const Run& run) { children_.push_back(run); }
+
+  Delete& id(std::string v) {
+    id_ = std::move(v);
+    return *this;
+  }
+  Delete& author(std::string v) {
+    author_ = std::move(v);
+    return *this;
+  }
+  Delete& date(std::string v) {
+    date_ = std::move(v);
+    return *this;
+  }
+  /// Append a run whose text becomes `<w:delText>`.
+  Delete& add_text(const std::string& text);
+  Delete& add_run(const Run& run) {
+    children_.push_back(run);
+    return *this;
+  }
+
+  const std::string& id() const { return id_; }
+  const std::string& author() const { return author_; }
+  const std::string& date() const { return date_; }
+  const std::vector<Run>& children() const { return children_; }
+
+  void build_to(xml::EventWriter& w) const;
+
+ private:
+  std::string id_;
+  std::string author_;
+  std::string date_;
+  std::vector<Run> children_;
+};
+
+/// `<w:ins w:id="…" w:author="…" w:date="…">` — a tracked insertion.
+///
+/// Children are paragraph children, because Word nests a `<w:del>` inside a
+/// `<w:ins>` when text was inserted and then deleted before accepting the
+/// change.
+class Insert {
+ public:
+  Insert() = default;
+  explicit Insert(const Run& run);
+
+  Insert& id(std::string v) {
+    id_ = std::move(v);
+    return *this;
+  }
+  Insert& author(std::string v) {
+    author_ = std::move(v);
+    return *this;
+  }
+  Insert& date(std::string v) {
+    date_ = std::move(v);
+    return *this;
+  }
+  Insert& add_run(const Run& run);
+  Insert& add_delete(const Delete& deletion);
+  /// Append an already-built child (used to flatten a nested `<w:ins>`, which
+  /// the model does not nest).
+  Insert& add_child(const ParagraphChild& child) {
+    children_.push_back(child);
+    return *this;
+  }
+
+  const std::string& id() const { return id_; }
+  const std::string& author() const { return author_; }
+  const std::string& date() const { return date_; }
+  const std::vector<ParagraphChild>& children() const { return children_; }
+
+  void build_to(xml::EventWriter& w) const;
+
+ private:
+  std::string id_;
+  std::string author_;
+  std::string date_;
+  std::vector<ParagraphChild> children_;
+};
+
+// ---------------------------------------------------------------------------
 // Paragraph
 // ---------------------------------------------------------------------------
 /// `<w:p w14:paraId="…">`
@@ -301,6 +402,10 @@ class Paragraph {
   Paragraph& add_run(Run&& run);
   Paragraph& add_text(const std::string& text);
   Paragraph& add_hyperlink(Hyperlink link);
+  /// `<w:ins>` — a tracked insertion wrapping runs (and nested deletions).
+  Paragraph& add_insert(Insert insert);
+  /// `<w:del>` — a tracked deletion wrapping runs whose text is `w:delText`.
+  Paragraph& add_delete(Delete deletion);
   Paragraph& add_bookmark_start(std::size_t id, const std::string& name);
   Paragraph& add_bookmark_end(std::size_t id);
 

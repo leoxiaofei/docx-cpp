@@ -384,6 +384,13 @@ void RunChild::build_to(xml::EventWriter& w) const {
     case Kind::Text:
       text_.build_to(w);
       break;
+    case Kind::DeleteText: {
+      // Same shape as `<w:t>`, but this is the text of a tracked deletion.
+      w.start("w:delText").attr("xml:space", "preserve");
+      w.text(text_.text());
+      w.end();
+      break;
+    }
     case Kind::Break: {
       const Break line_break(break_type_);
       line_break.build_to(w);

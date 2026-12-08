@@ -229,6 +229,7 @@ class RunChild {
  public:
   enum class Kind {
     Text,
+    DeleteText,
     Break,
     Tab,
     CarriageReturn,
@@ -243,6 +244,12 @@ class RunChild {
 
   static RunChild make_text(Text t) {
     RunChild c(Kind::Text);
+    c.text_ = std::move(t);
+    return c;
+  }
+  /// `<w:delText>` — the text of a run inside `<w:del>` (tracked deletion).
+  static RunChild make_delete_text(Text t) {
+    RunChild c(Kind::DeleteText);
     c.text_ = std::move(t);
     return c;
   }
@@ -337,6 +344,19 @@ class Run {
   }
   Run& add_text(Text text) {
     children_.push_back(RunChild::make_text(std::move(text)));
+    return *this;
+  }
+  /// Text of a run inside `<w:del>`; the writer emits `<w:delText>`.
+  Run& add_delete_text(const std::string& text) {
+    if (text.find('\n') == std::string::npos) {
+      children_.push_back(RunChild::make_delete_text(Text(text)));
+    } else {
+      children_.push_back(RunChild::make_delete_text(Text(strip_newlines(text))));
+    }
+    return *this;
+  }
+  Run& add_delete_text(Text text) {
+    children_.push_back(RunChild::make_delete_text(std::move(text)));
     return *this;
   }
   Run& add_break(BreakType type = BreakType::Page) {

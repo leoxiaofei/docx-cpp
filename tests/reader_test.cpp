@@ -781,6 +781,57 @@ TEST_CASE("reader: footnote and endnote separator ids survive a round trip") {
                           "</w:endnotePr>"));
 }
 
+TEST_CASE("reader: tracked changes survive a round trip with their metadata") {
+  docx::Insert insert;
+  insert.id("7").author("alice").date("2021-01-01T00:00:00Z");
+  insert.add_run(docx::Run().add_text("added"));
+
+  docx::Delete deletion;
+  deletion.id("8").author("bob").date("2021-02-02T00:00:00Z");
+  deletion.add_text("removed");
+
+  docx::Paragraph paragraph;
+  paragraph.add_insert(insert);
+  paragraph.add_delete(deletion);
+
+  docx::Docx builder;
+  builder.add_paragraph(paragraph);
+
+  docx::Docx round = docx::read_docx(to_bytes(builder.pack_to_string()));
+  const std::string rebuilt = round.build().document;
+
+  CHECK(contains(rebuilt, "<w:ins w:id=\"7\" w:author=\"alice\" "
+                          "w:date=\"2021-01-01T00:00:00Z\">"));
+  CHECK(contains(rebuilt, "<w:del w:id=\"8\" w:author=\"bob\" "
+                          "w:date=\"2021-02-02T00:00:00Z\">"));
+  CHECK(contains(rebuilt, "<w:delText xml:space=\"preserve\">removed</w:delText>"));
+  CHECK(contains(rebuilt, "<w:t xml:space=\"preserve\">added</w:t>"));
+}
+
+TEST_CASE("reader: a deletion nested inside an insertion survives") {
+  const std::string body =
+      "<w:p><w:ins w:id=\"2\" w:author=\"a1\" w:date=\"d1\">"
+      "<w:del w:id=\"1\" w:author=\"a2\" w:date=\"d2\">"
+      "<w:r><w:delText>Hello</w:delText></w:r></w:del></w:ins></w:p>";
+
+  docx::Docx base;
+  base.add_paragraph(docx::Paragraph().add_run(docx::Run().add_text("anchor")));
+
+  const std::string document =
+      "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+      "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+      "<w:body>" + body + "</w:body></w:document>";
+
+  docx::Docx round =
+      docx::read_docx(to_bytes(with_part(base.pack_to_string(), "word/document.xml", document)));
+  const std::string rebuilt = round.build().document;
+
+  CHECK(contains(rebuilt, "<w:ins w:id=\"2\" w:author=\"a1\" w:date=\"d1\">"));
+  CHECK(contains(rebuilt, "<w:del w:id=\"1\" w:author=\"a2\" w:date=\"d2\">"));
+  CHECK(contains(rebuilt, ">Hello<"));
+  CHECK(contains(rebuilt, "</w:del></w:ins>"));
+}
+
 TEST_CASE("reader: rejects a package without word/document.xml") {
   docx::ZipWriter zip = docx::ZipWriter::create_memory();
   zip.add_file("hello.txt", "not a docx");
