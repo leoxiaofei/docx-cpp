@@ -66,6 +66,8 @@ class DocumentChild {
 
   Kind kind() const { return kind_; }
   const Paragraph& paragraph() const;
+  /// The wrapped table; meaningful for `Kind::Table`.
+  const Table& table() const;
   /// The wrapped content control; meaningful for `Kind::Sdt`.
   const StructuredDataTag& sdt() const;
 
@@ -242,6 +244,8 @@ class HeaderChild {
  public:
   Kind kind() const { return kind_; }
   const Paragraph& paragraph() const { return paragraph_; }
+  /// The wrapped table; meaningful for `Kind::Table`.
+  const Table& table() const;
 
  private:
   Kind kind_;

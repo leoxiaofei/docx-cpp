@@ -59,6 +59,16 @@ DocumentChild DocumentChild::of(const StructuredDataTag& sdt) {
   return child;
 }
 
+const Table& DocumentChild::table() const {
+  static const Table kEmpty;
+  return table_ ? *table_ : kEmpty;
+}
+
+const Table& HeaderChild::table() const {
+  static const Table kEmpty;
+  return table_ ? *table_ : kEmpty;
+}
+
 const StructuredDataTag& DocumentChild::sdt() const {
   static const StructuredDataTag kEmpty;
   return sdt_ ? *sdt_ : kEmpty;

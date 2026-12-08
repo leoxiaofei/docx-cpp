@@ -372,3 +372,73 @@ TEST_CASE("docx: an unmodelled part keeps its relationship and content type") {
   REQUIRE(xml.extra_parts.size() == 1);
   CHECK(xml.extra_parts[0].name == "word/charts/chart1.xml");
 }
+
+TEST_CASE("docx: pictures and hyperlinks inside a table cell get relationships") {
+  docx::Paragraph cell_paragraph;
+  cell_paragraph.add_hyperlink(docx::Hyperlink("https://example.com/", docx::HyperlinkType::External));
+
+  docx::Pic pic("rIdImage1", std::string("\x89PNG\r\n\x1a\n", 8));
+  pic.size(9525, 9525);
+  cell_paragraph.add_run(docx::Run().add_image(pic));
+
+  docx::TableCell cell;
+  cell.add_paragraph(cell_paragraph);
+  docx::TableRow row;
+  row.add_cell(cell);
+  docx::Table table;
+  table.add_row(row);
+
+  docx::Docx builder;
+  builder.add_table(table);
+  const docx::XMLDocx xml = builder.build();
+
+  // A drawing inside a cell still references its media part by id, so the
+  // relationship has to exist or Word shows a broken picture.
+  CHECK(contains(xml.document, "r:embed=\"rIdImage1\""));
+  CHECK(contains(xml.document_rels, "rIdImage1"));
+  CHECK(contains(xml.document_rels, "media/image1.png"));
+  REQUIRE(xml.media.size() == 1);
+
+  // Same for an external hyperlink inside a cell.
+  CHECK(contains(xml.document, "<w:hyperlink r:id="));
+  CHECK(contains(xml.document_rels, "relationships/hyperlink"));
+}
+
+TEST_CASE("docx: a JPEG keeps its own extension and content type") {
+  // A JPEG handed back by the reader must not be relabelled as a PNG: the bytes
+  // would no longer match the declared content type.
+  const std::string jpeg("\xFF\xD8\xFF\xE0", 4);
+  docx::Pic pic("rIdImage1", jpeg);
+  pic.size(9525, 9525);
+
+  docx::Paragraph paragraph;
+  paragraph.add_run(docx::Run().add_image(pic));
+  docx::Docx builder;
+  builder.add_paragraph(paragraph);
+
+  const docx::XMLDocx xml = builder.build();
+  REQUIRE(xml.media.size() == 1);
+  CHECK(xml.media[0].first == "image1.jpeg");
+  CHECK(contains(xml.document_rels, "media/image1.jpeg"));
+  CHECK(contains(xml.content_type, "image/jpeg"));
+}
+
+TEST_CASE("docx: a picture with no explicit size takes it from the image bytes") {
+  // The canonical 1x1 transparent PNG.
+  const std::string png(
+      "\x89PNG\r\n\x1a\n\x00\x00\x00\x0DIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00"
+      "\x1F\x15\xC4\x89\x00\x00\x00\x0AIDATx\x9C" "c\x00\x01\x00\x00\x05\x00\x01\x0D\x0A\x2D\xB4"
+      "\x00\x00\x00\x00IEND\xAE\x42\x60\x82",
+      67);
+  docx::Pic pic("rIdImage1", png);  // no size() call
+
+  docx::Paragraph paragraph;
+  paragraph.add_run(docx::Run().add_image(pic));
+  docx::Docx builder;
+  builder.add_paragraph(paragraph);
+
+  const docx::XMLDocx xml = builder.build();
+  // 1 px at 96 dpi = 9525 EMU; a zero extent would make the picture invisible.
+  CHECK(contains(xml.document, "cx=\"9525\" cy=\"9525\""));
+  CHECK(xml.media[0].first == "image1.png");
+}

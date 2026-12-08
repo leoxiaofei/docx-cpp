@@ -21,6 +21,15 @@ bool contains(const std::string& haystack, const std::string& needle) {
   return haystack.find(needle) != std::string::npos;
 }
 
+std::size_t count_of(const std::string& haystack, const std::string& needle) {
+  std::size_t total = 0;
+  for (std::size_t at = haystack.find(needle); at != std::string::npos;
+       at = haystack.find(needle, at + needle.size())) {
+    ++total;
+  }
+  return total;
+}
+
 std::vector<std::uint8_t> to_bytes(const std::string& text) {
   return std::vector<std::uint8_t>(text.begin(), text.end());
 }
@@ -47,7 +56,17 @@ docx::Table make_table() {
   docx::TableCellProperty cell_property;
   cell_property.grid_span(2);
   body_cell.property() = cell_property;
-  body_cell.add_paragraph(docx::Paragraph().add_run(docx::Run().add_text("spanning")));
+
+  // A picture and a link *inside a cell*: their relationships have to be
+  // collected from the table subtree, not just from the body paragraphs.
+  docx::Pic cell_pic("rIdImageCell", std::string("\x89PNG\r\n\x1a\n", 8));
+  cell_pic.size(9525, 9525);
+  docx::Paragraph cell_paragraph;
+  cell_paragraph.add_hyperlink(
+      docx::Hyperlink("https://example.com/cell", docx::HyperlinkType::External));
+  cell_paragraph.add_run(docx::Run().add_text("spanning"));
+  cell_paragraph.add_run(docx::Run().add_image(cell_pic));
+  body_cell.add_paragraph(cell_paragraph);
   body_row.add_cell(body_cell);
   table.add_row(body_row);
 
@@ -207,7 +226,7 @@ TEST_CASE("kitchen sink: one document with every supported feature round trips")
   const docx::XMLDocx first = builder.build();
 
   // The package holds every part the document needs.
-  REQUIRE(first.media.size() == 2);
+  REQUIRE(first.media.size() == 3);
   REQUIRE(first.headers.size() == 1);
   REQUIRE(first.footers.size() == 1);
   CHECK(contains(first.comments, "<w:comment w:id=\"0\""));
@@ -227,12 +246,16 @@ TEST_CASE("kitchen sink: one document with every supported feature round trips")
   }
 
   // Media, relationships and the auxiliary parts survive too.
-  CHECK(second.media.size() == 2);
+  CHECK(second.media.size() == 3);
   CHECK(second.headers.size() == 1);
   CHECK(second.footers.size() == 1);
   CHECK(contains(second.comments, ">a note<"));
   CHECK(contains(second.footnotes, ">the note<"));
   CHECK(contains(second.settings, "<w:evenAndOddHeaders />"));
+
+  // Both the body link and the one inside the table cell must resolve.
+  CHECK(count_of(second.document_rels, "relationships/hyperlink") == 2);
+  CHECK(count_of(second.document_rels, "relationships/image") == 3);
 }
 
 TEST_CASE("kitchen sink: writing the reloaded document is byte-identical") {

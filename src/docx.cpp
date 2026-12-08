@@ -70,6 +70,108 @@ std::size_t collect_hyperlinks(const Paragraph& paragraph, Rels& rels) {
   return added;
 }
 
+/// Visit every paragraph reachable from a document child.
+///
+/// Pictures and hyperlinks live in paragraphs, and paragraphs live in table
+/// cells, nested tables and content controls as well as in the body. Walking
+/// only the top-level paragraphs left `<w:drawing r:embed=...>` and
+/// `<w:hyperlink r:id=...>` inside a table pointing at relationships that were
+/// never created -- which is a broken picture and a dead link in Word.
+template <class Visit>
+void for_each_paragraph(const DocumentChild& child, Visit&& visit);
+
+template <class Visit>
+void for_each_paragraph(const HeaderChild& child, Visit&& visit);
+
+template <class Visit>
+void for_each_table_paragraph(const Table& table, Visit& visit);
+
+template <class Visit>
+void for_each_cell_paragraph(const TableCell& cell, Visit& visit) {
+  const std::vector<TableCellContent> children = cell.children();
+  for (std::size_t i = 0; i < children.size(); ++i) {
+    if (children[i].kind() == TableCellContent::Kind::Paragraph) {
+      visit(children[i].paragraph());
+    } else {
+      for_each_table_paragraph(children[i].table(), visit);
+    }
+  }
+}
+
+template <class Visit>
+void for_each_table_paragraph(const Table& table, Visit& visit) {
+  const std::vector<TableRow>& rows = table.rows();
+  for (std::size_t r = 0; r < rows.size(); ++r) {
+    const std::vector<TableCell>& cells = rows[r].cells();
+    for (std::size_t c = 0; c < cells.size(); ++c) {
+      for_each_cell_paragraph(cells[c], visit);
+    }
+  }
+}
+
+template <class Visit>
+void for_each_paragraph(const DocumentChild& child, Visit&& visit) {
+  switch (child.kind()) {
+    case DocumentChild::Kind::Paragraph:
+      visit(child.paragraph());
+      break;
+    case DocumentChild::Kind::Table:
+      for_each_table_paragraph(child.table(), visit);
+      break;
+    case DocumentChild::Kind::Sdt:
+      for (std::size_t i = 0; i < child.sdt().children().size(); ++i) {
+        for_each_paragraph(child.sdt().children()[i], visit);
+      }
+      break;
+    default:
+      break;
+  }
+}
+
+template <class Visit>
+void for_each_paragraph(const HeaderChild& child, Visit&& visit) {
+  if (child.kind() == HeaderChild::Kind::Paragraph) {
+    visit(child.paragraph());
+  } else {
+    for_each_table_paragraph(child.table(), visit);
+  }
+}
+
+/// Extension of an encoded image, decided by its magic bytes.
+///
+/// A `Pic` keeps the bytes only, and the reader hands back exactly what the
+/// package contained — a JPEG just as readily as a PNG. Naming every media part
+/// `.png` and declaring `image/png` makes the package lie about its own content.
+const char* image_extension(const std::string& bytes) {
+  if (bytes.size() >= 8 && bytes.compare(0, 8, "\x89PNG\r\n\x1a\n", 8) == 0) {
+    return "png";
+  }
+  if (bytes.size() >= 3 && bytes.compare(0, 3, "\xFF\xD8\xFF", 3) == 0) {
+    return "jpeg";
+  }
+  if (bytes.size() >= 6 && (bytes.compare(0, 6, "GIF87a", 6) == 0 ||
+                            bytes.compare(0, 6, "GIF89a", 6) == 0)) {
+    return "gif";
+  }
+  if (bytes.size() >= 2 && bytes.compare(0, 2, "BM", 2) == 0) {
+    return "bmp";
+  }
+  if (bytes.size() >= 4 && (bytes.compare(0, 4, "II*\0", 4) == 0 ||
+                            bytes.compare(0, 4, "MM\0*", 4) == 0)) {
+    return "tiff";
+  }
+  return "png";  // the docx-rs default
+}
+
+const char* image_content_type(const char* extension) {
+  const std::string name(extension);
+  if (name == "jpeg") return "image/jpeg";
+  if (name == "gif") return "image/gif";
+  if (name == "bmp") return "image/bmp";
+  if (name == "tiff") return "image/tiff";
+  return "image/png";
+}
+
 /// `<w:fonts … />` — docx-rs writes an empty font table unless fonts are added.
 std::string build_font_table() {
   std::string out;
@@ -291,10 +393,10 @@ XMLDocx Docx::build() {
   // the ids invented here for package parts must not collide with them.
   std::vector<std::pair<std::string, std::string> > body_pictures;
   for (std::size_t i = 0; i < document_.children().size(); ++i) {
-    const DocumentChild& child = document_.children()[i];
-    if (child.kind() == DocumentChild::Kind::Paragraph) {
-      collect_paragraph_images(child.paragraph(), body_pictures);
-    }
+    for_each_paragraph(document_.children()[i],
+                       [&body_pictures](const Paragraph& paragraph) {
+                         collect_paragraph_images(paragraph, body_pictures);
+                       });
   }
   std::set<std::string> taken_ids;
   for (std::size_t i = 0; i < body_pictures.size(); ++i) {
@@ -341,10 +443,10 @@ XMLDocx Docx::build() {
 
   // External hyperlinks used in the body need relationship entries.
   for (std::size_t i = 0; i < document_.children().size(); ++i) {
-    const DocumentChild& child = document_.children()[i];
-    if (child.kind() == DocumentChild::Kind::Paragraph) {
-      collect_hyperlinks(child.paragraph(), document_rels);
-    }
+    for_each_paragraph(document_.children()[i],
+                       [&document_rels](const Paragraph& paragraph) {
+                         collect_hyperlinks(paragraph, document_rels);
+                       });
   }
 
   // Comments and footnotes are always present as parts, as in docx-rs.
@@ -376,7 +478,8 @@ XMLDocx Docx::build() {
   std::vector<std::pair<std::string, std::string> > media;
   std::size_t media_index = 0;
   for (std::size_t i = 0; i < body_pictures.size(); ++i) {
-    const std::string file = "image" + number_suffix(media_index++) + ".png";
+    const std::string file = "image" + number_suffix(media_index++) + "." +
+                             image_extension(body_pictures[i].second);
     document_rels.add_relationship(Relationship(
         body_pictures[i].first, std::string(kRelTypeBase) + "image", "media/" + file));
     media.push_back(std::make_pair(file, body_pictures[i].second));
@@ -400,6 +503,20 @@ XMLDocx Docx::build() {
                             "application/vnd.openxmlformats-package.relationships+xml");
   content_types.add_default("xml", "application/xml");
   content_types.add_default("png", "image/png");
+  // A JPEG (or GIF/BMP/TIFF) handed back by the reader keeps its own extension
+  // and content type instead of being relabelled as a PNG.
+  for (std::size_t i = 0; i < media.size(); ++i) {
+    const std::string& name = media[i].first;
+    const std::size_t dot = name.find_last_of('.');
+    if (dot == std::string::npos) {
+      continue;
+    }
+    const std::string extension = name.substr(dot + 1);
+    if (extension != "png") {
+      content_types.add_default(extension, image_content_type(extension.c_str()));
+    }
+  }
+
   content_types.add_override("/word/document.xml", kContentTypeMain);
   content_types.add_override("/word/styles.xml", kContentTypeStyles);
   content_types.add_override("/word/settings.xml", kContentTypeSettings);
@@ -452,14 +569,15 @@ XMLDocx Docx::build() {
     std::size_t entries = 0;
     std::vector<std::pair<std::string, std::string> > pictures;
     for (std::size_t j = 0; j < headers_[i].children().size(); ++j) {
-      const HeaderChild& child = headers_[i].children()[j];
-      if (child.kind() == HeaderChild::Kind::Paragraph) {
-        entries += collect_hyperlinks(child.paragraph(), header_rels);
-        collect_paragraph_images(child.paragraph(), pictures);
-      }
+      for_each_paragraph(headers_[i].children()[j],
+                         [&](const Paragraph& paragraph) {
+                           entries += collect_hyperlinks(paragraph, header_rels);
+                           collect_paragraph_images(paragraph, pictures);
+                         });
     }
     for (std::size_t j = 0; j < pictures.size(); ++j) {
-      const std::string file = "image" + number_suffix(media_index++) + ".png";
+      const std::string file = "image" + number_suffix(media_index++) + "." +
+                               image_extension(pictures[j].second);
       header_rels.add_relationship(Relationship(
           pictures[j].first, std::string(kRelTypeBase) + "image", "media/" + file));
       media.push_back(std::make_pair(file, pictures[j].second));
@@ -479,14 +597,15 @@ XMLDocx Docx::build() {
     std::size_t entries = 0;
     std::vector<std::pair<std::string, std::string> > pictures;
     for (std::size_t j = 0; j < footers_[i].children().size(); ++j) {
-      const HeaderChild& child = footers_[i].children()[j];
-      if (child.kind() == HeaderChild::Kind::Paragraph) {
-        entries += collect_hyperlinks(child.paragraph(), footer_rels);
-        collect_paragraph_images(child.paragraph(), pictures);
-      }
+      for_each_paragraph(footers_[i].children()[j],
+                         [&](const Paragraph& paragraph) {
+                           entries += collect_hyperlinks(paragraph, footer_rels);
+                           collect_paragraph_images(paragraph, pictures);
+                         });
     }
     for (std::size_t j = 0; j < pictures.size(); ++j) {
-      const std::string file = "image" + number_suffix(media_index++) + ".png";
+      const std::string file = "image" + number_suffix(media_index++) + "." +
+                               image_extension(pictures[j].second);
       footer_rels.add_relationship(Relationship(
           pictures[j].first, std::string(kRelTypeBase) + "image", "media/" + file));
       media.push_back(std::make_pair(file, pictures[j].second));

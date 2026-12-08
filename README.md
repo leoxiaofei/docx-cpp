@@ -331,7 +331,8 @@ line spacing, tabs, styles, numbering references), section properties (page
 size/margin/orientation, title page, columns, doc grid), tables (rows, cells,
 widths, borders, margins, merges, shading), style definitions including table
 styles, numbering (abstract numbering, levels, overrides), headers and footers,
-bookmarks, hyperlinks, inline and floating images, comments, footnotes, tracked changes
+bookmarks, hyperlinks, inline and floating images (anywhere in the body, including
+inside table cells and content controls), comments, footnotes, tracked changes
 (`w:ins`/`w:del` with their id, author and date), block content controls
 (`w:sdt` with alias, tag, id and lock), fields (complex `fldChar`
 sequences and `fldSimple`, with their instruction and cached result), and
@@ -381,6 +382,12 @@ order is re-emitted canonically, and a false toggle such as
 this library round-trip byte-identically, including `tblLook`, `gridBefore`/
 `gridAfter` and cell `noWrap`/`tcFitText`, which are carried as pass-through
 fields.
+
+Pictures keep the format they were created from: the media part is named and
+declared from the image's magic bytes (PNG, JPEG, GIF, BMP, TIFF) rather than
+always `.png`, and a `Pic` built from bytes without calling `size()` takes its
+natural size out of the PNG/JPEG header instead of being written with a zero
+extent.
 
 Two model differences worth knowing, both a consequence of the frozen header
 shapes rather than of the XML: `Pic::name()`/`description()` are carried but not

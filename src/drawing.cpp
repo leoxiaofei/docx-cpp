@@ -63,6 +63,91 @@ std::int32_t xfrm_rotation(const Pic& pic) {
   return rotation.has() ? rotation.get() : 0;
 }
 
+/// One EMU is 1/9525 of a pixel at 96 dpi, which is what Word assumes.
+constexpr std::uint32_t kEmuPerPixel = 9525;
+
+std::uint32_t read_be32(const std::string& data, std::size_t at) {
+  if (at + 4 > data.size()) {
+    return 0;
+  }
+  return (static_cast<std::uint32_t>(static_cast<unsigned char>(data[at])) << 24) |
+         (static_cast<std::uint32_t>(static_cast<unsigned char>(data[at + 1])) << 16) |
+         (static_cast<std::uint32_t>(static_cast<unsigned char>(data[at + 2])) << 8) |
+         static_cast<std::uint32_t>(static_cast<unsigned char>(data[at + 3]));
+}
+
+std::uint32_t read_be16(const std::string& data, std::size_t at) {
+  if (at + 2 > data.size()) {
+    return 0;
+  }
+  return (static_cast<std::uint32_t>(static_cast<unsigned char>(data[at])) << 8) |
+         static_cast<std::uint32_t>(static_cast<unsigned char>(data[at + 1]));
+}
+
+/// Pixel size from a PNG header (`IHDR` follows the 8-byte signature).
+bool png_pixel_size(const std::string& data, std::uint32_t& width, std::uint32_t& height) {
+  if (data.size() < 24 || data.compare(0, 8, "\x89PNG\r\n\x1a\n", 8) != 0 ||
+      data.compare(12, 4, "IHDR", 4) != 0) {
+    return false;
+  }
+  width = read_be32(data, 16);
+  height = read_be32(data, 20);
+  return width != 0 && height != 0;
+}
+
+/// Pixel size from a JPEG's first start-of-frame marker.
+bool jpeg_pixel_size(const std::string& data, std::uint32_t& width, std::uint32_t& height) {
+  if (data.size() < 4 || data.compare(0, 3, "\xFF\xD8\xFF", 3) != 0) {
+    return false;
+  }
+  std::size_t at = 2;
+  while (at + 9 < data.size()) {
+    if (static_cast<unsigned char>(data[at]) != 0xFF) {
+      ++at;
+      continue;
+    }
+    const unsigned char marker = static_cast<unsigned char>(data[at + 1]);
+    if (marker == 0xD8 || marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) {
+      at += 2;  // standalone markers carry no length
+      continue;
+    }
+    const std::uint32_t length = read_be16(data, at + 2);
+    const bool is_sof = marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 &&
+                        marker != 0xCC;
+    if (is_sof) {
+      height = read_be16(data, at + 5);
+      width = read_be16(data, at + 7);
+      return width != 0 && height != 0;
+    }
+    if (length < 2) {
+      return false;
+    }
+    at += 2 + length;
+  }
+  return false;
+}
+
+/// The size the drawing is written with.
+///
+/// A `Pic` built from encoded bytes has a zero size until `size()` is called, and
+/// a zero extent is an invisible picture in Word. docx-rs reads the dimensions
+/// out of the image itself, so when the caller did not set a size the natural
+/// size is taken from the PNG/JPEG header.
+void picture_size(const Pic& pic, std::uint32_t& width, std::uint32_t& height) {
+  width = pic.width();
+  height = pic.height();
+  if (width != 0 && height != 0) {
+    return;
+  }
+  std::uint32_t pixels_w = 0;
+  std::uint32_t pixels_h = 0;
+  if (png_pixel_size(pic.data(), pixels_w, pixels_h) ||
+      jpeg_pixel_size(pic.data(), pixels_w, pixels_h)) {
+    width = pixels_w * kEmuPerPixel;
+    height = pixels_h * kEmuPerPixel;
+  }
+}
+
 }  // namespace
 
 Pic::Pic(std::string id, std::string data)
@@ -125,7 +210,10 @@ void Pic::build_to(xml::EventWriter& w) const {
   w.start("pic:spPr").attr("bwMode", "auto");
   w.start("a:xfrm").attr_int("rot", xfrm_rotation(*this));
   w.start("a:off").attr("x", "0").attr("y", "0").end();
-  w.start("a:ext").attr_uint("cx", w_emu_).attr_uint("cy", h_emu_).end();
+  std::uint32_t ext_w = 0;
+  std::uint32_t ext_h = 0;
+  picture_size(*this, ext_w, ext_h);
+  w.start("a:ext").attr_uint("cx", ext_w).attr_uint("cy", ext_h).end();
   w.end();  // </a:xfrm>
 
   // open_a_prst_geom("rect") / a_av_lst
@@ -264,10 +352,10 @@ void Drawing::build_to(xml::EventWriter& w) const {
     write_anchor_position(w, "wp:positionH", anchor.horizontal);
     write_anchor_position(w, "wp:positionV", anchor.vertical);
 
-    w.start("wp:extent")
-        .attr_uint("cx", pic_.width())
-        .attr_uint("cy", pic_.height())
-        .end();
+    std::uint32_t ext_w = 0;
+    std::uint32_t ext_h = 0;
+    picture_size(pic_, ext_w, ext_h);
+    w.start("wp:extent").attr_uint("cx", ext_w).attr_uint("cy", ext_h).end();
     w.start("wp:effectExtent")
         .attr("l", "0")
         .attr("t", "0")
@@ -289,10 +377,10 @@ void Drawing::build_to(xml::EventWriter& w) const {
         .attr("distR", "0");
 
     // wp_extent: the Drawing Object Size, in EMU (20.4.2.7 extent).
-    w.start("wp:extent")
-        .attr_uint("cx", pic_.width())
-        .attr_uint("cy", pic_.height())
-        .end();
+    std::uint32_t ext_w = 0;
+    std::uint32_t ext_h = 0;
+    picture_size(pic_, ext_w, ext_h);
+    w.start("wp:extent").attr_uint("cx", ext_w).attr_uint("cy", ext_h).end();
 
     // wp_effect_extent("0", "0", "0", "0") — declared order is b, l, r, t.
     w.start("wp:effectExtent")

@@ -311,7 +311,7 @@ python3 tools/fixture_audit.py --fixtures third_party/docx-rs/fixtures \
 **写入**——文本/run 与 run 格式，段落布局（对齐、缩进、行距、制表位、样式、编号引用），
 节属性（页面尺寸/页边距/方向、首页、分栏、文档网格），表格（行、单元格、宽度、边框、边距、
 合并、底纹），样式定义（包括表格样式），编号（抽象编号、级别、覆盖），页眉和页脚，书签，
-超链接，内联图片和浮动图片，批注，脚注，修订（`w:ins`/`w:del` 及其 id、作者和日期），
+超链接，内联图片和浮动图片（可在正文任意位置，包括表格单元格和内容控件内部），批注，脚注，修订（`w:ins`/`w:del` 及其 id、作者和日期），
 块级内容控件（`w:sdt` 及其 alias、tag、id 和 lock），域（复杂的 `fldChar` 序列与 `fldSimple`，
 及其指令和缓存结果），以及核心/应用/自定义文档属性。
 
@@ -345,6 +345,10 @@ python3 tools/fixture_audit.py --fixtures third_party/docx-rs/fixtures \
 会按规范顺序重新发出，而诸如 `<w:cantSplit w:val="0"/>` 这样的假开关会被丢弃而不是保留。本库
 写出的表格可以逐字节一致地往返，包括 `tblLook`、`gridBefore`/`gridAfter` 以及单元格的
 `noWrap`/`tcFitText`，它们都作为直通字段携带。
+
+图片会保留它被创建时的格式：媒体部件的命名与声明取自图片的魔数字节（PNG、JPEG、GIF、BMP、TIFF），
+而不是一律写成 `.png`；由字节构造、未调用 `size()` 的 `Pic` 会从 PNG/JPEG 头部取出自然尺寸，
+而不会以零尺寸输出。
 
 有两处值得了解的模型差异，二者都源于被冻结的头文件接口形态，而不是 XML 本身：
 `Pic::name()`/`description()` 会被携带但不参与序列化（docx-rs 硬编码为 `pic:cNvPr id="0" name=""`），
