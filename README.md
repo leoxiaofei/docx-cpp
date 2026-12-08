@@ -2,6 +2,8 @@
 
 [![ci](https://github.com/leoxiaofei/docx-cpp/actions/workflows/ci.yml/badge.svg)](https://github.com/leoxiaofei/docx-cpp/actions/workflows/ci.yml)
 
+**English** | [简体中文](README.zh-CN.md)
+
 A **C++14** re-implementation of the Rust crate [`docx-rs`](https://github.com/bokuweb/docx-rs)
 — *"a .docx file writer"* — with an interface that follows the Rust one closely
 and an output that is meant to be **byte-identical** for the XML parts it emits.
@@ -332,9 +334,8 @@ styles, numbering (abstract numbering, levels, overrides), headers and footers,
 bookmarks, hyperlinks, inline and floating images, comments, footnotes, tracked changes
 (`w:ins`/`w:del` with their id, author and date), block content controls
 (`w:sdt` with alias, tag, id and lock), fields (complex `fldChar`
-sequences and `fldSimple`, with their instruction and cached result), block
-content controls (`w:sdt` with alias, tag, id and lock), and core/app/custom
-document properties.
+sequences and `fldSimple`, with their instruction and cached result), and
+core/app/custom document properties.
 
 **Reading** — the same set, plus the package relationships needed to reconnect
 hyperlinks and images.
