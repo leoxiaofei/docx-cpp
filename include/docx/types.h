@@ -295,7 +295,6 @@ enum class StyleType { Paragraph, Character, Numbering, Table };
 
 /// `<w:spacing w:lineRule="…" />`
 enum class LineSpacingType { Auto, AtLeast, Exact };
-
 inline const char* to_string(LineSpacingType v) {
   switch (v) {
     case LineSpacingType::Auto: return "auto";
@@ -303,6 +302,18 @@ inline const char* to_string(LineSpacingType v) {
     case LineSpacingType::Exact: return "exact";
   }
   return "auto";
+}
+
+/// `<w:fldChar w:fldCharType="begin|separate|end" />`
+enum class FieldCharType { Begin, Separate, End };
+
+inline const char* to_string(FieldCharType v) {
+  switch (v) {
+    case FieldCharType::Begin: return "begin";
+    case FieldCharType::Separate: return "separate";
+    case FieldCharType::End: return "end";
+  }
+  return "begin";
 }
 
 inline const char* to_string(StyleType v) {

@@ -288,7 +288,7 @@ ctest --test-dir build -V
 `tests/` is doctest-based, one file per module (`run_test.cpp`,
 `paragraph_test.cpp`, `table_test.cpp`, `styles_test.cpp`, `numbering_test.cpp`,
 `package_parts_test.cpp`, `drawing_test.cpp`, `docx_test.cpp`,
-`reader_test.cpp`). The suite covers ~250 cases / ~530 assertions; the writer
+`reader_test.cpp`). The suite covers ~260 cases / ~550 assertions; the writer
 tests assert the same literal XML strings as the upstream Rust tests, and the
 reader tests are round trips through the package.
 
@@ -328,13 +328,14 @@ size/margin/orientation, title page, columns, doc grid), tables (rows, cells,
 widths, borders, margins, merges, shading), style definitions including table
 styles, numbering (abstract numbering, levels, overrides), headers and footers,
 bookmarks, hyperlinks, inline images, comments, footnotes, tracked changes
-(`w:ins`/`w:del` with their id, author and date), core/app/custom document
-properties.
+(`w:ins`/`w:del` with their id, author and date), fields (complex `fldChar`
+sequences and `fldSimple`, with their instruction and cached result), and
+core/app/custom document properties.
 
 **Reading** — the same set, plus the package relationships needed to reconnect
 hyperlinks and images.
 
-Not ported yet: table-of-contents fields, structured data tags (content
+Not ported yet: structured data tags (content
 controls — the reader descends into `w:sdt` to keep the content, but the control
 itself is not modelled), custom XML items, floating/anchored drawings, text
 boxes, shapes and charts, the `commentsExtended` part, and revision markers that

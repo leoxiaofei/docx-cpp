@@ -208,6 +208,7 @@ class ParagraphProperty {
 class Hyperlink;
 class Insert;
 class Delete;
+class Field;
 
 /// One block child of a paragraph.
 ///
@@ -217,7 +218,7 @@ class Delete;
 /// owns its own hyperlinks.
 class ParagraphChild {
  public:
-  enum class Kind { Run, Hyperlink, BookmarkStart, BookmarkEnd, Insert, Delete };
+  enum class Kind { Run, Hyperlink, BookmarkStart, BookmarkEnd, Insert, Delete, Field };
 
   /// In-place construction from a run (lets containers emplace instead of copy).
   explicit ParagraphChild(Run&& run) : kind_(Kind::Run), run_(std::move(run)) {}
@@ -229,6 +230,8 @@ class ParagraphChild {
   /// `<w:ins>` / `<w:del>` — a tracked insertion or deletion.
   static ParagraphChild of(const Insert& insert);
   static ParagraphChild of(const Delete& deletion);
+  /// `<w:fldSimple>` or the `fldChar` run sequence of a complex field.
+  static ParagraphChild of(const Field& field);
 
   ParagraphChild(const ParagraphChild& other);
   ParagraphChild& operator=(const ParagraphChild& other);
@@ -243,6 +246,8 @@ class ParagraphChild {
   /// The wrapped revision; meaningful for `Kind::Insert` / `Kind::Delete`.
   const Insert& insert() const;
   const Delete& deletion() const;
+  /// The wrapped field; meaningful for `Kind::Field`.
+  const Field& field() const;
 
   void build_to(xml::EventWriter& w) const;
 
@@ -256,6 +261,7 @@ class ParagraphChild {
   std::shared_ptr<BookmarkEnd> bookmark_end_;
   std::shared_ptr<Insert> insert_;
   std::shared_ptr<Delete> delete_;
+  std::shared_ptr<Field> field_;
 };
 
 // ---------------------------------------------------------------------------
@@ -387,6 +393,61 @@ class Insert {
 };
 
 // ---------------------------------------------------------------------------
+// Fields
+// ---------------------------------------------------------------------------
+
+/// A Word field: `<w:fldSimple w:instr="…">` or the complex run sequence
+/// `fldChar begin` → `instrText` → `fldChar separate` → result → `fldChar end`.
+///
+/// The model stores the instruction and the cached result, and always writes the
+/// form it was created with, so a document keeps the shape Word wrote. A field
+/// with an instruction but no result (a page number before it is laid out, for
+/// instance) is written without the `separate` step.
+class Field {
+ public:
+  Field() = default;
+
+  static Field simple(std::string instruction) {
+    Field field;
+    field.kind_ = Kind::Simple;
+    field.instruction_ = std::move(instruction);
+    return field;
+  }
+  static Field complex(std::string instruction) {
+    Field field;
+    field.kind_ = Kind::Complex;
+    field.instruction_ = std::move(instruction);
+    return field;
+  }
+
+  enum class Kind { Simple, Complex };
+
+  Field& dirty(bool value) {
+    dirty_ = value;
+    return *this;
+  }
+  /// Append a run of the cached result.
+  Field& add_result_run(const Run& run) {
+    result_.push_back(run);
+    return *this;
+  }
+
+  Kind kind() const { return kind_; }
+  bool is_simple() const { return kind_ == Kind::Simple; }
+  const std::string& instruction() const { return instruction_; }
+  bool dirty() const { return dirty_; }
+  const std::vector<Run>& result() const { return result_; }
+
+  void build_to(xml::EventWriter& w) const;
+
+ private:
+  Kind kind_ = Kind::Complex;
+  std::string instruction_;
+  bool dirty_ = false;
+  std::vector<Run> result_;
+};
+
+// ---------------------------------------------------------------------------
 // Paragraph
 // ---------------------------------------------------------------------------
 /// `<w:p w14:paraId="…">`
@@ -406,6 +467,8 @@ class Paragraph {
   Paragraph& add_insert(Insert insert);
   /// `<w:del>` — a tracked deletion wrapping runs whose text is `w:delText`.
   Paragraph& add_delete(Delete deletion);
+  /// A field (`<w:fldSimple>` or the `fldChar` run sequence).
+  Paragraph& add_field(const Field& field);
   Paragraph& add_bookmark_start(std::size_t id, const std::string& name);
   Paragraph& add_bookmark_end(std::size_t id);
 

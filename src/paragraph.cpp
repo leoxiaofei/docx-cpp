@@ -372,6 +372,9 @@ ParagraphChild::ParagraphChild(const ParagraphChild& other)
   if (other.delete_) {
     delete_.reset(new Delete(*other.delete_));
   }
+  if (other.field_) {
+    field_.reset(new Field(*other.field_));
+  }
 }
 
 ParagraphChild& ParagraphChild::operator=(const ParagraphChild& other) {
@@ -410,6 +413,11 @@ void ParagraphChild::build_to(xml::EventWriter& w) const {
     case Kind::Delete:
       if (delete_) {
         delete_->build_to(w);
+      }
+      break;
+    case Kind::Field:
+      if (field_) {
+        field_->build_to(w);
       }
       break;
     case Kind::BookmarkStart:
@@ -640,6 +648,70 @@ Paragraph& Paragraph::add_insert(Insert insert) {
 Paragraph& Paragraph::add_delete(Delete deletion) {
   children_.push_back(ParagraphChild::of(deletion));
   return *this;
+}
+
+Paragraph& Paragraph::add_field(const Field& field) {
+  children_.push_back(ParagraphChild::of(field));
+  return *this;
+}
+
+// ---------------------------------------------------------------------------
+// Fields
+// ---------------------------------------------------------------------------
+
+ParagraphChild ParagraphChild::of(const Field& field) {
+  ParagraphChild child(Kind::Field);
+  child.field_.reset(new Field(field));
+  return child;
+}
+
+const Field& ParagraphChild::field() const {
+  static const Field kEmpty;
+  return field_ ? *field_ : kEmpty;
+}
+
+namespace {
+
+/// `<w:r><w:fldChar …/></w:r>` — one step of a complex field. Word writes these
+/// as bare runs (no `<w:rPr>`), so the model does too.
+void write_field_char(xml::EventWriter& w, FieldCharType type, bool dirty = false) {
+  w.start("w:r").start("w:fldChar").attr("w:fldCharType", to_string(type));
+  if (dirty) {
+    w.attr("w:dirty", "true");
+  }
+  w.end().end();
+}
+
+}  // namespace
+
+void Field::build_to(xml::EventWriter& w) const {
+  if (kind_ == Kind::Simple) {
+    // The instruction is an attribute, so it has to be escaped here: the model
+    // keeps the decoded text.
+    w.start("w:fldSimple").attr("w:instr", escape_owned(instruction_));
+    for (std::size_t i = 0; i < result_.size(); ++i) {
+      result_[i].build_to(w);
+    }
+    w.end();
+    return;
+  }
+
+  write_field_char(w, FieldCharType::Begin, dirty_);
+
+  w.start("w:r");
+  w.start("w:instrText").attr("xml:space", "preserve");
+  w.text(escape_owned(instruction_));
+  w.end();
+  w.end();
+
+  if (!result_.empty()) {
+    write_field_char(w, FieldCharType::Separate);
+    for (std::size_t i = 0; i < result_.size(); ++i) {
+      result_[i].build_to(w);
+    }
+  }
+
+  write_field_char(w, FieldCharType::End);
 }
 
 }  // namespace docx

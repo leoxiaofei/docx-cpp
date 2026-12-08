@@ -446,3 +446,47 @@ TEST_CASE("paragraph: a deletion nested inside an insertion is preserved") {
   CHECK(xml.find(">gone<") != std::string::npos);
   CHECK(xml.find("</w:del></w:ins>") != std::string::npos);
 }
+
+// ---------------------------------------------------------------------------
+// Fields
+// ---------------------------------------------------------------------------
+
+TEST_CASE("field: a complex field writes begin, instruction, separate, result, end") {
+  docx::Field field = docx::Field::complex(" PAGE ");
+  field.add_result_run(docx::Run().add_text("1"));
+
+  const std::string expected =
+      "<w:r><w:fldChar w:fldCharType=\"begin\" /></w:r>"
+      "<w:r><w:instrText xml:space=\"preserve\"> PAGE </w:instrText></w:r>"
+      "<w:r><w:fldChar w:fldCharType=\"separate\" /></w:r>"
+      "<w:r><w:rPr /><w:t xml:space=\"preserve\">1</w:t></w:r>"
+      "<w:r><w:fldChar w:fldCharType=\"end\" /></w:r>";
+  CHECK(xml_of(field) == expected);
+}
+
+TEST_CASE("field: a field with no cached result omits the separate step") {
+  docx::Field field = docx::Field::complex(" PAGE ");
+  const std::string xml = xml_of(field);
+  CHECK(xml.find("separate") == std::string::npos);
+  CHECK(xml.find("w:fldCharType=\"begin\"") != std::string::npos);
+  CHECK(xml.find("w:fldCharType=\"end\"") != std::string::npos);
+}
+
+TEST_CASE("field: a dirty field marks the begin step") {
+  docx::Field field = docx::Field::complex(" TOC \\o \"1-3\" ");
+  field.dirty(true);
+  const std::string xml = xml_of(field);
+  CHECK(xml.find("w:fldCharType=\"begin\" w:dirty=\"true\"") != std::string::npos);
+  // The instruction is escaped into the element text.
+  CHECK(xml.find("TOC \\o &quot;1-3&quot;") != std::string::npos);
+}
+
+TEST_CASE("field: a simple field writes fldSimple with an escaped instruction") {
+  docx::Field field = docx::Field::simple(" PAGE ");
+  field.add_result_run(docx::Run().add_text("7"));
+
+  const std::string expected =
+      "<w:fldSimple w:instr=\" PAGE \"><w:r><w:rPr /><w:t xml:space=\"preserve\">7</w:t>"
+      "</w:r></w:fldSimple>";
+  CHECK(xml_of(field) == expected);
+}

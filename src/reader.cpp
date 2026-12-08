@@ -756,6 +756,15 @@ void parse_run(pugi::xml_node rnode, const MediaResolver& media, Run& run) {
     } else if (std::strcmp(name, "w:delText") == 0) {
       // Text of a run inside `<w:del>`; keeps the tracked deletion intact.
       run.add_delete_text(Text(text_of(el)));
+    } else if (std::strcmp(name, "w:fldChar") == 0) {
+      const char* type = attr(el, "w:fldCharType");
+      const FieldCharType kind = (type != nullptr && std::strcmp(type, "separate") == 0)
+                                     ? FieldCharType::Separate
+                                     : (type != nullptr && std::strcmp(type, "end") == 0)
+                                           ? FieldCharType::End
+                                           : FieldCharType::Begin;
+      run.add_field_char(kind, toggle_value_from(attr(el, "w:dirty")) &&
+                                    attr(el, "w:dirty") != nullptr);
     } else if (std::strcmp(name, "w:drawing") == 0) {
       // `Run::add_image` is the only drawing form the model has; an inline
       // picture whose media part cannot be resolved is dropped, not an error.
@@ -1046,6 +1055,77 @@ void parse_insert_children(pugi::xml_node node, const MediaResolver& media, Inse
   }
 }
 
+Paragraph parse_paragraph(pugi::xml_node pnode, const MediaResolver& media);
+
+/// True when `run` holds exactly one child and that child is a field character.
+bool single_field_char(const Run& run, FieldCharType& type) {
+  const std::vector<RunChild>& children = run.children();
+  if (children.size() != 1 || children[0].kind() != RunChild::Kind::FieldChar) {
+    return false;
+  }
+  type = children[0].field_char_type();
+  return true;
+}
+
+/// Append the instruction text of `run` (a run holding `w:instrText`).
+void append_instruction(const Run& run, std::string& out) {
+  const std::vector<RunChild>& children = run.children();
+  for (std::size_t i = 0; i < children.size(); ++i) {
+    if (children[i].kind() == RunChild::Kind::InstrText) {
+      // `instr_` is stored escaped, the model wants the raw instruction.
+      out += replace_escaped(children[i].instr_text());
+    }
+  }
+}
+
+/// If `cursor` starts a complex field, consume the whole run sequence, append the
+/// field to `paragraph` and advance `cursor` past it. Returns false (leaving
+/// `cursor` untouched) when this is not a field, or when the sequence never
+/// closes -- an unterminated field is left as plain runs rather than guessed at.
+bool try_parse_complex_field(pugi::xml_node& cursor, const MediaResolver& media,
+                             Paragraph& paragraph) {
+  Run first;
+  parse_run(cursor, media, first);
+  FieldCharType type = FieldCharType::Begin;
+  if (!single_field_char(first, type) || type != FieldCharType::Begin) {
+    return false;
+  }
+  const std::vector<RunChild>& first_children = first.children();
+  const bool dirty = first_children[0].field_char_dirty();
+
+  std::string instruction;
+  std::vector<Run> result;
+  bool separated = false;
+  pugi::xml_node node = cursor.next_sibling();
+  while (node != nullptr) {
+    if (std::strcmp(node.name(), "w:r") != 0) {
+      return false;
+    }
+    Run run;
+    parse_run(node, media, run);
+    FieldCharType step = FieldCharType::Begin;
+    if (single_field_char(run, step) && step == FieldCharType::End) {
+      Field field = Field::complex(instruction);
+      field.dirty(dirty);
+      for (std::size_t i = 0; i < result.size(); ++i) {
+        field.add_result_run(result[i]);
+      }
+      paragraph.add_field(field);
+      cursor = node.next_sibling();
+      return true;
+    }
+    if (single_field_char(run, step) && step == FieldCharType::Separate) {
+      separated = true;
+    } else if (separated) {
+      result.push_back(run);
+    } else {
+      append_instruction(run, instruction);
+    }
+    node = node.next_sibling();
+  }
+  return false;
+}
+
 Paragraph parse_paragraph(pugi::xml_node pnode, const MediaResolver& media) {
   Paragraph paragraph;
   const char* para_id = attr(pnode, "w14:paraId");
@@ -1053,7 +1133,8 @@ Paragraph parse_paragraph(pugi::xml_node pnode, const MediaResolver& media) {
     paragraph.id(para_id);
   }
 
-  for (pugi::xml_node el = pnode.first_child(); el; el = el.next_sibling()) {
+  pugi::xml_node el = pnode.first_child();
+  while (el != nullptr) {
     const char* name = el.name();
     if (std::strcmp(name, "w:pPr") == 0) {
       ParagraphProperty property;
@@ -1070,9 +1151,24 @@ Paragraph parse_paragraph(pugi::xml_node pnode, const MediaResolver& media) {
       }
       paragraph.property() = property;
     } else if (std::strcmp(name, "w:r") == 0) {
+      // A field is a run sequence, not a single run: fold it before falling
+      // back to the plain-run path.
+      if (try_parse_complex_field(el, media, paragraph)) {
+        continue;
+      }
       Run run;
       parse_run(el, media, run);
       paragraph.add_run(std::move(run));
+    } else if (std::strcmp(name, "w:fldSimple") == 0) {
+      Field field = Field::simple(attr(el, "w:instr") != nullptr ? attr(el, "w:instr") : "");
+      for (pugi::xml_node child = el.first_child(); child; child = child.next_sibling()) {
+        if (std::strcmp(child.name(), "w:r") == 0) {
+          Run run;
+          parse_run(child, media, run);
+          field.add_result_run(run);
+        }
+      }
+      paragraph.add_field(field);
     } else if (std::strcmp(name, "w:ins") == 0) {
       Insert insert;
       if (const char* id = attr(el, "w:id")) insert.id(id);
@@ -1114,12 +1210,14 @@ Paragraph parse_paragraph(pugi::xml_node pnode, const MediaResolver& media) {
       } else {
         const int id = attr_int(el, "w:id");
         if (id < 0) {
-          continue;  // Word's separator footnotes carry negative ids
+          el = el.next_sibling();  // separator footnotes carry negative ids
+          continue;
         }
         run.add_footnote_reference(static_cast<std::size_t>(id));
       }
       paragraph.add_run(std::move(run));
     }
+    el = el.next_sibling();
   }
   return paragraph;
 }

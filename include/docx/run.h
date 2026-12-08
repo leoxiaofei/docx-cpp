@@ -236,6 +236,7 @@ class RunChild {
     NoBreakHyphen,
     SoftHyphen,
     InstrText,
+    FieldChar,
     Drawing,
     CommentStart,
     CommentEnd,
@@ -271,6 +272,13 @@ class RunChild {
     c.instr_ = escape(instruction);
     return c;
   }
+  /// `<w:fldChar w:fldCharType="…" />` — one step of a complex field.
+  static RunChild make_field_char(FieldCharType type, bool dirty = false) {
+    RunChild c(Kind::FieldChar);
+    c.field_char_type_ = type;
+    c.field_char_dirty_ = dirty;
+    return c;
+  }
   static RunChild make_drawing(const Drawing& d);
   static RunChild make_comment_start(std::size_t id) {
     RunChild c(Kind::CommentStart);
@@ -292,6 +300,10 @@ class RunChild {
   const Text& text() const { return text_; }
   /// Valid when `kind() == Kind::Drawing`.
   const Drawing* drawing() const { return drawing_.get(); }
+  /// Valid when `kind() == Kind::InstrText`; the text is stored escaped.
+  const std::string& instr_text() const { return instr_; }
+  FieldCharType field_char_type() const { return field_char_type_; }
+  bool field_char_dirty() const { return field_char_dirty_; }
 
   void build_to(xml::EventWriter& w) const;
 
@@ -305,6 +317,8 @@ class RunChild {
   std::string instr_;
   std::shared_ptr<const Drawing> drawing_;
   std::size_t mark_id_ = 0;
+  FieldCharType field_char_type_ = FieldCharType::Begin;
+  bool field_char_dirty_ = false;
 };
 
 /// docx-rs strips newlines in `Run::add_text` before escaping the text
@@ -381,6 +395,11 @@ class Run {
   }
   Run& add_instr_text(const std::string& instruction) {
     children_.push_back(RunChild::make_instr_text(instruction));
+    return *this;
+  }
+  /// One step of a complex field (`begin` / `separate` / `end`).
+  Run& add_field_char(FieldCharType type, bool dirty = false) {
+    children_.push_back(RunChild::make_field_char(type, dirty));
     return *this;
   }
   /// `<w:drawing>` with an inline picture, like docx-rs `Run::add_image`.

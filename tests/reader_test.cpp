@@ -832,6 +832,74 @@ TEST_CASE("reader: a deletion nested inside an insertion survives") {
   CHECK(contains(rebuilt, "</w:del></w:ins>"));
 }
 
+TEST_CASE("reader: a complex field survives a round trip with its result") {
+  docx::Field field = docx::Field::complex(" PAGE ");
+  field.add_result_run(docx::Run().add_text("3"));
+
+  docx::Paragraph paragraph;
+  paragraph.add_field(field);
+
+  docx::Docx builder;
+  builder.add_paragraph(paragraph);
+
+  docx::Docx round = docx::read_docx(to_bytes(builder.pack_to_string()));
+  const std::string rebuilt = round.build().document;
+
+  CHECK(contains(rebuilt, "<w:fldChar w:fldCharType=\"begin\" />"));
+  CHECK(contains(rebuilt, "<w:instrText xml:space=\"preserve\"> PAGE </w:instrText>"));
+  CHECK(contains(rebuilt, "<w:fldChar w:fldCharType=\"separate\" />"));
+  CHECK(contains(rebuilt, "<w:fldChar w:fldCharType=\"end\" />"));
+  CHECK(contains(rebuilt, ">3<"));
+  // The run sequence is folded into one field, not left as loose runs.
+  CHECK(count_of(rebuilt, "<w:instrText") == 1);
+}
+
+TEST_CASE("reader: a fldSimple field survives a round trip") {
+  docx::Field field = docx::Field::simple(" PAGE ");
+  field.add_result_run(docx::Run().add_text("9"));
+
+  docx::Paragraph paragraph;
+  paragraph.add_field(field);
+
+  docx::Docx builder;
+  builder.add_paragraph(paragraph);
+
+  docx::Docx round = docx::read_docx(to_bytes(builder.pack_to_string()));
+  const std::string rebuilt = round.build().document;
+
+  CHECK(contains(rebuilt, "<w:fldSimple w:instr=\" PAGE \">"));
+  CHECK(contains(rebuilt, ">9<"));
+}
+
+TEST_CASE("reader: a field split across runs is folded into one field") {
+  // Word writes the begin / instruction / end steps as separate runs.
+  const std::string body =
+      "<w:p>"
+      "<w:r><w:fldChar w:fldCharType=\"begin\" /></w:r>"
+      "<w:r><w:instrText xml:space=\"preserve\"> NUMPAGES </w:instrText></w:r>"
+      "<w:r><w:fldChar w:fldCharType=\"separate\" /></w:r>"
+      "<w:r><w:t>12</w:t></w:r>"
+      "<w:r><w:fldChar w:fldCharType=\"end\" /></w:r>"
+      "</w:p>";
+
+  docx::Docx base;
+  base.add_paragraph(docx::Paragraph().add_run(docx::Run().add_text("anchor")));
+
+  const std::string document =
+      "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+      "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+      "<w:body>" + body + "</w:body></w:document>";
+
+  docx::Docx round =
+      docx::read_docx(to_bytes(with_part(base.pack_to_string(), "word/document.xml", document)));
+  const std::string rebuilt = round.build().document;
+
+  CHECK(contains(rebuilt, "NUMPAGES"));
+  CHECK(contains(rebuilt, ">12<"));
+  CHECK(count_of(rebuilt, "w:fldCharType=\"begin\"") == 1);
+  CHECK(count_of(rebuilt, "w:fldCharType=\"end\"") == 1);
+}
+
 TEST_CASE("reader: rejects a package without word/document.xml") {
   docx::ZipWriter zip = docx::ZipWriter::create_memory();
   zip.add_file("hello.txt", "not a docx");

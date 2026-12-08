@@ -416,6 +416,13 @@ void RunChild::build_to(xml::EventWriter& w) const {
       w.text(instr_);
       w.end();
       break;
+    case Kind::FieldChar:
+      w.start("w:fldChar").attr("w:fldCharType", to_string(field_char_type_));
+      if (field_char_dirty_) {
+        w.attr("w:dirty", "true");
+      }
+      w.end();
+      break;
     case Kind::Drawing:
       if (drawing_) {
         drawing_->build_to(w);

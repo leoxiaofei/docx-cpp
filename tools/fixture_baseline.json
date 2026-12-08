@@ -2,7 +2,6 @@
   "allowed_marker_losses": {
     "alternate content": 3,
     "content control": 4,
-    "field": 7,
     "floating image": 6,
     "image": 5,
     "table": 1,
@@ -14,7 +13,6 @@
   "categories": {
     "alternate content": "mc:AlternateContent fallbacks (roadmap phase 6)",
     "content control": "w:sdt properties; the content is kept, the control shell is not (phase 5)",
-    "field": "w:fldChar / w:fldSimple field structure (roadmap phase 3)",
     "floating image": "wp:anchor positioning is not modelled (roadmap phase 4)",
     "image": "pictures that are anchored, VML or inside a text box, so there is no inline Pic to keep",
     "table": "tables inside word/comments.xml -- Comment holds paragraphs only",
