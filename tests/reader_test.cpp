@@ -900,6 +900,45 @@ TEST_CASE("reader: a field split across runs is folded into one field") {
   CHECK(count_of(rebuilt, "w:fldCharType=\"end\"") == 1);
 }
 
+TEST_CASE("reader: a floating picture survives with its position and wrap mode") {
+  docx::Pic pic("rIdImage1", std::string("\x89PNG\r\n\x1a\n", 8));
+  pic.size(9525, 9525);
+
+  docx::AnchorInfo anchor;
+  anchor.dist_l = 114300;
+  anchor.relative_height = 251658240;
+  anchor.horizontal.relative_from = docx::RelativeFrom::Margin;
+  anchor.horizontal.offset = 798195;
+  anchor.vertical.relative_from = docx::RelativeFrom::Paragraph;
+  anchor.vertical.offset = 38100;
+  anchor.wrap = docx::WrapType::Square;
+  anchor.wrap_text = std::string("bothSides");
+  anchor.doc_pr_name = "Figure 3";
+  anchor.doc_pr_description = std::string("a cat");
+  pic.anchor(anchor);
+
+  docx::Paragraph paragraph;
+  paragraph.add_run(docx::Run().add_image(pic));
+
+  docx::Docx builder;
+  builder.add_paragraph(paragraph);
+
+  docx::Docx round = docx::read_docx(to_bytes(builder.pack_to_string()));
+  const docx::XMLDocx xml = round.build();
+
+  CHECK(contains(xml.document, "<wp:anchor "));
+  CHECK(contains(xml.document, "distL=\"114300\""));
+  CHECK(contains(xml.document, "<wp:positionH relativeFrom=\"margin\">"));
+  CHECK(contains(xml.document, "<wp:posOffset>798195</wp:posOffset>"));
+  CHECK(contains(xml.document, "<wp:wrapSquare wrapText=\"bothSides\" />"));
+  CHECK(contains(xml.document, "name=\"Figure 3\""));
+  CHECK(contains(xml.document, "descr=\"a cat\""));
+  CHECK(!contains(xml.document, "<wp:inline"));
+  // The media part and its relationship are still registered.
+  REQUIRE(xml.media.size() == 1);
+  CHECK(contains(xml.document_rels, "media/image1.png"));
+}
+
 TEST_CASE("reader: rejects a package without word/document.xml") {
   docx::ZipWriter zip = docx::ZipWriter::create_memory();
   zip.add_file("hello.txt", "not a docx");

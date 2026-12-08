@@ -337,3 +337,63 @@ TEST_CASE("pic::setters and accessors round trip") {
   CHECK(drawing.pic().width() == 9525u);
   CHECK(drawing.pic().height() == 19050u);
 }
+
+// ---------------------------------------------------------------------------
+// Floating pictures
+// ---------------------------------------------------------------------------
+
+TEST_CASE("drawing: an anchored picture writes wp:anchor with its position") {
+  docx::Pic pic("rIdImage1", std::string("\x89PNG", 4));
+  pic.size(9525, 9525);
+
+  docx::AnchorInfo anchor;
+  anchor.dist_l = 114300;
+  anchor.dist_r = 114300;
+  anchor.relative_height = 251658240;
+  anchor.horizontal.relative_from = docx::RelativeFrom::Margin;
+  anchor.horizontal.offset = 798195;
+  anchor.vertical.relative_from = docx::RelativeFrom::Paragraph;
+  anchor.vertical.offset = 38100;
+  anchor.wrap = docx::WrapType::Square;
+  anchor.wrap_text = std::string("bothSides");
+  anchor.doc_pr_id = "3";
+  anchor.doc_pr_name = "Figure 3";
+  anchor.doc_pr_description = std::string("a cat");
+  pic.anchor(anchor);
+
+  const std::string xml = build(docx::Drawing(pic));
+
+  CHECK(xml.find("<wp:anchor ") != std::string::npos);
+  CHECK(xml.find("distL=\"114300\"") != std::string::npos);
+  CHECK(xml.find("relativeHeight=\"251658240\"") != std::string::npos);
+  CHECK(xml.find("<wp:positionH relativeFrom=\"margin\"><wp:posOffset>798195") !=
+        std::string::npos);
+  CHECK(xml.find("<wp:positionV relativeFrom=\"paragraph\"><wp:posOffset>38100") !=
+        std::string::npos);
+  CHECK(xml.find("<wp:wrapSquare wrapText=\"bothSides\" />") != std::string::npos);
+  CHECK(xml.find("name=\"Figure 3\"") != std::string::npos);
+  CHECK(xml.find("descr=\"a cat\"") != std::string::npos);
+  CHECK(xml.find("<wp:inline") == std::string::npos);
+}
+
+TEST_CASE("drawing: an inline picture has no anchor") {
+  docx::Pic pic("rIdImage1", std::string("\x89PNG", 4));
+  pic.size(9525, 9525);
+  const std::string xml = build(docx::Drawing(pic));
+  CHECK(xml.find("<wp:inline") != std::string::npos);
+  CHECK(xml.find("<wp:anchor") == std::string::npos);
+}
+
+TEST_CASE("drawing: wrapNone and an aligned position") {
+  docx::Pic pic("rIdImage2", std::string("\x89PNG", 4));
+  pic.size(100, 200);
+  docx::AnchorInfo anchor;
+  anchor.wrap = docx::WrapType::None;
+  anchor.horizontal.relative_from = docx::RelativeFrom::Column;
+  anchor.horizontal.align = std::string("center");
+  pic.anchor(anchor);
+
+  const std::string xml = build(docx::Drawing(pic));
+  CHECK(xml.find("<wp:wrapNone />") != std::string::npos);
+  CHECK(xml.find("<wp:align>center</wp:align>") != std::string::npos);
+}

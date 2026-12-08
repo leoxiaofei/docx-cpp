@@ -34,7 +34,10 @@
 // document.xml (it becomes the media part payload).
 #include "docx/drawing.h"
 
+#include "docx/escape.h"
+
 #include <cstdint>
+#include <cstdio>
 #include <utility>
 
 namespace docx {
@@ -156,51 +159,157 @@ void Pic::build_to(xml::EventWriter& w) const {
 // docx-rs drives the four `wp:inline` distances from `Pic::dist_t/b/l/r`;
 // the frozen `Pic` has no such fields, so the defaults of
 // `Pic::new_with_dimensions` (all zero) are written unconditionally.
-void Drawing::build_to(xml::EventWriter& w) const {
-  // open_drawing
-  w.start("w:drawing");
 
-  // open_wp_inline(distT, distB, distL, distR)
-  w.start("wp:inline")
-      .attr("distT", "0")
-      .attr("distB", "0")
-      .attr("distL", "0")
-      .attr("distR", "0");
+namespace {
 
-  // wp_extent: the Drawing Object Size, in EMU (20.4.2.7 extent).
-  w.start("wp:extent")
-      .attr_uint("cx", pic_.width())
-      .attr_uint("cy", pic_.height())
-      .end();
+/// `<wp:positionH>` / `<wp:positionV>`: `relativeFrom` plus either an absolute
+/// offset in EMU or an alignment.
+void write_anchor_position(xml::EventWriter& w, const char* element,
+                           const AnchorPosition& position) {
+  w.start(element).attr("relativeFrom", to_string(position.relative_from));
+  if (position.align.has()) {
+    w.start("wp:align").text(escape_owned(position.align.get())).end();
+  } else {
+    char buffer[32];
+    std::snprintf(buffer, sizeof(buffer), "%lld",
+                  static_cast<long long>(position.offset));
+    w.start("wp:posOffset").text(buffer).end();
+  }
+  w.end();
+}
 
-  // wp_effect_extent("0", "0", "0", "0") — declared order is b, l, r, t.
-  w.start("wp:effectExtent")
-      .attr("b", "0")
-      .attr("l", "0")
-      .attr("r", "0")
-      .attr("t", "0")
-      .end();
+/// The `<wp:wrap*>` element that tells Word how text flows around the picture.
+void write_wrap(xml::EventWriter& w, const AnchorInfo& anchor) {
+  switch (anchor.wrap) {
+    case WrapType::None:
+      w.start("wp:wrapNone").end();
+      break;
+    case WrapType::Square:
+      w.start("wp:wrapSquare")
+          .attr("wrapText", anchor.wrap_text.value_or("bothSides"))
+          .end();
+      break;
+    case WrapType::Tight:
+      w.start("wp:wrapTight")
+          .attr("wrapText", anchor.wrap_text.value_or("bothSides"))
+          .end();
+      break;
+    case WrapType::Through:
+      w.start("wp:wrapThrough")
+          .attr("wrapText", anchor.wrap_text.value_or("bothSides"))
+          .end();
+      break;
+    case WrapType::TopAndBottom:
+      w.start("wp:wrapTopAndBottom").end();
+      break;
+  }
+}
 
-  // wp_doc_pr("1", "Figure")
-  w.start("wp:docPr").attr("id", "1").attr("name", "Figure").end();
+/// `<wp:docPr>` — the drawing's identity and, importantly, its alternative text.
+void write_doc_pr(xml::EventWriter& w, const std::string& id, const std::string& name,
+                  const Maybe<std::string>& description) {
+  w.start("wp:docPr").attr("id", id).attr("name", escape_owned(name));
+  if (description.has()) {
+    w.attr("descr", escape_owned(description.get()));
+  }
+  w.end();
+}
 
-  // open_wp_c_nv_graphic_frame_pr / a_graphic_frame_locks(ns, "1")
+void write_graphic_frame_pr(xml::EventWriter& w) {
   w.start("wp:cNvGraphicFramePr");
   w.start("a:graphicFrameLocks")
       .attr("xmlns:a", kDrawingMainNamespace)
       .attr("noChangeAspect", "1")
       .end();
-  w.end();  // </wp:cNvGraphicFramePr>
+  w.end();
+}
 
-  // open_a_graphic("…/main") / open_a_graphic_data("…/picture") /
-  // add_child(pic)
+void write_graphic(xml::EventWriter& w, const Pic& pic) {
   w.start("a:graphic").attr("xmlns:a", kDrawingMainNamespace);
   w.start("a:graphicData").attr("uri", kPictureNamespace);
-  pic_.build_to(w);
+  pic.build_to(w);
   w.end();  // </a:graphicData>
   w.end();  // </a:graphic>
+}
 
-  w.end();  // </wp:inline>
+}  // namespace
+
+void Drawing::build_to(xml::EventWriter& w) const {
+  w.start("w:drawing");
+
+  if (pic_.anchor().has()) {
+    const AnchorInfo& anchor = pic_.anchor().get();
+
+    // open_wp_anchor: the positional attributes of the floating picture.
+    w.start("wp:anchor");
+    w.attr_int("distT", anchor.dist_t);
+    w.attr_int("distB", anchor.dist_b);
+    w.attr_int("distL", anchor.dist_l);
+    w.attr_int("distR", anchor.dist_r);
+    w.attr("simplePos", anchor.simple_pos ? "1" : "0");
+    w.attr_uint("relativeHeight", anchor.relative_height);
+    w.attr("behindDoc", anchor.behind_doc ? "1" : "0");
+    w.attr("locked", anchor.locked ? "1" : "0");
+    w.attr("layoutInCell", anchor.layout_in_cell ? "1" : "0");
+    w.attr("allowOverlap", anchor.allow_overlap ? "1" : "0");
+    if (anchor.anchor_id.has()) {
+      w.attr("wp14:anchorId", anchor.anchor_id.get());
+    }
+    if (anchor.edit_id.has()) {
+      w.attr("wp14:editId", anchor.edit_id.get());
+    }
+
+    // `<wp:simplePos>` is required by the schema even when unused.
+    w.start("wp:simplePos").attr("x", "0").attr("y", "0").end();
+    write_anchor_position(w, "wp:positionH", anchor.horizontal);
+    write_anchor_position(w, "wp:positionV", anchor.vertical);
+
+    w.start("wp:extent")
+        .attr_uint("cx", pic_.width())
+        .attr_uint("cy", pic_.height())
+        .end();
+    w.start("wp:effectExtent")
+        .attr("l", "0")
+        .attr("t", "0")
+        .attr("r", "0")
+        .attr("b", "0")
+        .end();
+    write_wrap(w, anchor);
+    write_doc_pr(w, anchor.doc_pr_id, anchor.doc_pr_name, anchor.doc_pr_description);
+    write_graphic_frame_pr(w);
+    write_graphic(w, pic_);
+
+    w.end();  // </wp:anchor>
+  } else {
+    // open_wp_inline(distT, distB, distL, distR)
+    w.start("wp:inline")
+        .attr("distT", "0")
+        .attr("distB", "0")
+        .attr("distL", "0")
+        .attr("distR", "0");
+
+    // wp_extent: the Drawing Object Size, in EMU (20.4.2.7 extent).
+    w.start("wp:extent")
+        .attr_uint("cx", pic_.width())
+        .attr_uint("cy", pic_.height())
+        .end();
+
+    // wp_effect_extent("0", "0", "0", "0") — declared order is b, l, r, t.
+    w.start("wp:effectExtent")
+        .attr("b", "0")
+        .attr("l", "0")
+        .attr("r", "0")
+        .attr("t", "0")
+        .end();
+
+    // wp_doc_pr("1", "Figure")
+    w.start("wp:docPr").attr("id", "1").attr("name", "Figure").end();
+    write_graphic_frame_pr(w);
+    write_graphic(w, pic_);
+
+    w.end();  // </wp:inline>
+  }
+
   w.end();  // </w:drawing>
 }
 

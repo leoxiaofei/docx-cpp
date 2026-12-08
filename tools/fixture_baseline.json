@@ -2,8 +2,8 @@
   "allowed_marker_losses": {
     "alternate content": 3,
     "content control": 4,
-    "floating image": 6,
-    "image": 5,
+    "floating image": 2,
+    "image": 2,
     "table": 1,
     "table look": 1,
     "text box / shape": 2,
@@ -13,8 +13,8 @@
   "categories": {
     "alternate content": "mc:AlternateContent fallbacks (roadmap phase 6)",
     "content control": "w:sdt properties; the content is kept, the control shell is not (phase 5)",
-    "floating image": "wp:anchor positioning is not modelled (roadmap phase 4)",
-    "image": "pictures that are anchored, VML or inside a text box, so there is no inline Pic to keep",
+    "floating image": "a floating picture whose drawing is a text box / shape, not a pic:pic",
+    "image": "text-box drawings (no pic:pic to keep) and VML pictures",
     "table": "tables inside word/comments.xml -- Comment holds paragraphs only",
     "table look": "w:tblLook inside a comment table (same limitation as above)",
     "text box / shape": "w:txbxContent and wps:wsp (roadmap phase 6)",

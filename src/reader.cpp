@@ -551,19 +551,116 @@ struct InlinePicture {
   std::uint32_t height = 0;
   bool has_rotation = false;
   int rotation = 0;
+  /// Set when the drawing was written as `<wp:anchor>` (a floating picture).
+  bool is_anchor = false;
+  AnchorInfo anchor;
 };
 
-/// `<w:drawing>` -> inline picture.
+RelativeFrom relative_from_value(const char* value) {
+  if (value == nullptr) return RelativeFrom::Column;
+  const std::pair<const char*, RelativeFrom> table[] = {
+      {"margin", RelativeFrom::Margin},   {"page", RelativeFrom::Page},
+      {"column", RelativeFrom::Column},   {"paragraph", RelativeFrom::Paragraph},
+      {"character", RelativeFrom::Character}, {"line", RelativeFrom::Line},
+      {"text", RelativeFrom::Text},       {"topMargin", RelativeFrom::TopMargin},
+      {"bottomMargin", RelativeFrom::BottomMargin},
+      {"insideMargin", RelativeFrom::InsideMargin},
+      {"outsideMargin", RelativeFrom::OutsideMargin},
+  };
+  for (const auto& entry : table) {
+    if (std::strcmp(value, entry.first) == 0) return entry.second;
+  }
+  return RelativeFrom::Column;
+}
+
+/// `<wp:positionH>` / `<wp:positionV>`: `relativeFrom` plus `wp:posOffset` or
+/// `wp:align`.
+AnchorPosition parse_anchor_position(pugi::xml_node anchor, const char* name) {
+  AnchorPosition position;
+  const pugi::xml_node node = find_descendant(anchor, name);
+  if (!node) {
+    return position;
+  }
+  position.relative_from = relative_from_value(attr(node, "relativeFrom"));
+  for (pugi::xml_node child = node.first_child(); child; child = child.next_sibling()) {
+    const char* child_name = child.name();
+    if (std::strcmp(child_name, "wp:posOffset") == 0) {
+      position.offset = std::strtoll(child.text().get(), nullptr, 10);
+    } else if (std::strcmp(child_name, "wp:align") == 0) {
+      position.align = std::string(child.text().get());
+    }
+  }
+  return position;
+}
+
+/// `<wp:anchor>` — the positional attributes, the wrap mode and the alt text.
+AnchorInfo parse_anchor(pugi::xml_node anchor) {
+  AnchorInfo info;
+  info.dist_t = attr_int(anchor, "distT", 0);
+  info.dist_b = attr_int(anchor, "distB", 0);
+  info.dist_l = attr_int(anchor, "distL", 0);
+  info.dist_r = attr_int(anchor, "distR", 0);
+  info.simple_pos = attr(anchor, "simplePos") != nullptr
+                        ? toggle_value_from(attr(anchor, "simplePos"))
+                        : false;
+  info.relative_height =
+      static_cast<std::uint32_t>(attr_int(anchor, "relativeHeight", 0));
+  info.behind_doc =
+      attr(anchor, "behindDoc") != nullptr ? toggle_value_from(attr(anchor, "behindDoc")) : false;
+  info.locked =
+      attr(anchor, "locked") != nullptr ? toggle_value_from(attr(anchor, "locked")) : false;
+  info.layout_in_cell = attr(anchor, "layoutInCell") != nullptr
+                            ? toggle_value_from(attr(anchor, "layoutInCell"))
+                            : true;
+  info.allow_overlap = attr(anchor, "allowOverlap") != nullptr
+                           ? toggle_value_from(attr(anchor, "allowOverlap"))
+                           : true;
+  if (const char* value = attr(anchor, "wp14:anchorId")) info.anchor_id = std::string(value);
+  if (const char* value = attr(anchor, "wp14:editId")) info.edit_id = std::string(value);
+
+  info.horizontal = parse_anchor_position(anchor, "wp:positionH");
+  info.vertical = parse_anchor_position(anchor, "wp:positionV");
+
+  const std::pair<const char*, WrapType> wraps[] = {
+      {"wp:wrapNone", WrapType::None},
+      {"wp:wrapSquare", WrapType::Square},
+      {"wp:wrapTight", WrapType::Tight},
+      {"wp:wrapThrough", WrapType::Through},
+      {"wp:wrapTopAndBottom", WrapType::TopAndBottom},
+  };
+  for (const auto& entry : wraps) {
+    const pugi::xml_node node = find_descendant(anchor, entry.first);
+    if (!node) continue;
+    info.wrap = entry.second;
+    if (const char* text = attr(node, "wrapText")) info.wrap_text = std::string(text);
+    break;
+  }
+
+  const pugi::xml_node doc_pr = find_descendant(anchor, "wp:docPr");
+  if (doc_pr) {
+    if (const char* value = attr(doc_pr, "id")) info.doc_pr_id = value;
+    if (const char* value = attr(doc_pr, "name")) info.doc_pr_name = value;
+    if (const char* value = attr(doc_pr, "descr")) info.doc_pr_description = std::string(value);
+  }
+  return info;
+}
+
+/// `<w:drawing>` -> picture. Handles both `<wp:inline>` and `<wp:anchor>`.
 ///
-/// Only the inline case is modelled (`Drawing` wraps `wp:inline`; there is no
-/// floating-image representation), so an anchored drawing is skipped rather
-/// than silently reflowed. Everything unresolvable - no `wp:inline`, no
-/// `pic:pic`, no `r:embed`, a relationship that does not point at a media part,
-/// no geometry - also yields an invalid picture and is skipped, never thrown.
+/// Everything unresolvable - no inline/anchor, no `pic:pic`, no `r:embed`, a
+/// relationship that does not point at a media part, no geometry - also yields an
+/// invalid picture and is skipped, never thrown.
 InlinePicture parse_inline_picture(pugi::xml_node drawing, const MediaResolver& media) {
   InlinePicture picture;
 
-  const pugi::xml_node inline_node = find_descendant(drawing, "wp:inline");
+  pugi::xml_node inline_node = find_descendant(drawing, "wp:inline");
+  if (!inline_node) {
+    inline_node = find_descendant(drawing, "wp:anchor");
+    if (inline_node) {
+      picture.is_anchor = true;
+      picture.anchor = parse_anchor(inline_node);
+    }
+  }
   if (!inline_node) {
     return picture;
   }
@@ -774,6 +871,9 @@ void parse_run(pugi::xml_node rnode, const MediaResolver& media, Run& run) {
         pic.size(picture.width, picture.height);
         if (picture.has_rotation) {
           pic.rotation(picture.rotation);
+        }
+        if (picture.is_anchor) {
+          pic.anchor(picture.anchor);
         }
         run.add_image(pic);
       }
